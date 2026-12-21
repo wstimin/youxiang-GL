@@ -42,7 +42,7 @@ test('public and routine admin responses never expose a stored TOTP secret', () 
   assert.doesNotMatch(stateRoute, /a\.token_encrypted\s*,|SELECT id, secret_encrypted|decrypt\(|totpEntries:[^\n]*secret/);
 });
 
-test('administrator secret reveal requires password confirmation and is audited', () => {
+test('alias and 2FA reveals use the admin session, rate limits and auditing without another password', () => {
   const fs = require('node:fs');
   const server = fs.readFileSync('src/server.js', 'utf8');
   const schema = fs.readFileSync('src/schema.sql', 'utf8');
@@ -51,18 +51,23 @@ test('administrator secret reveal requires password confirmation and is audited'
   const totpRoute = server.slice(server.indexOf("app.post('/api/admin/totp-entries/:id/secrets'"), server.indexOf("app.delete('/api/admin/totp-entries/:id'"));
   assert.match(schema, /token_encrypted TEXT/);
   assert.match(schema, /CREATE TABLE IF NOT EXISTS totp_entries/);
-  assert.match(server, /INSERT INTO aliases\(mail_account_id, address, label, token_digest, token_encrypted/);
-  assert.match(server, /\[accountId, address, label, digest\(token\), encrypt\(token\)/);
+  const mailboxes = fs.readFileSync('src/mailboxes.js', 'utf8');
+  assert.match(mailboxes, /INSERT INTO aliases\(mail_account_id, address, label, token_digest, token_encrypted/);
+  assert.match(mailboxes, /\[accountId, address, label, digest\(token\), encrypt\(token\)/);
   assert.match(server, /token_digest = \$1, token_encrypted = \$2/);
-  assert.match(aliasRoute, /verifyPassword\(password/);
+  for (const route of [aliasRoute, totpRoute]) {
+    assert.match(route, /\.\.\.adminApi\(/);
+    assert.match(server, /function adminApi\(handler\)[\s\S]+?noStore\(res\);\s+try \{ await handler/);
+    assert.match(route, /rateLimit\(/);
+    assert.doesNotMatch(route, /verifyPassword|password_hash|req\.body\.password/);
+  }
   assert.match(aliasRoute, /alias_secrets_revealed/);
   assert.match(aliasRoute, /queryToken: decrypt\(alias\.token_encrypted\)/);
-  assert.match(totpRoute, /verifyPassword/);
   assert.match(totpRoute, /totp_secret_revealed/);
   assert.match(totpRoute, /secret = decrypt\(entry\.secret_encrypted\)/);
   assert.match(admin, /data-alias-secrets/);
   assert.match(admin, /data-totp-secrets/);
-  assert.match(admin, /当前管理员密码/);
+  assert.doesNotMatch(admin, /当前管理员密码|alias-secrets-password|totp-secrets-password/);
 });
 
 test('standalone TOTP storage is independent from mail aliases', () => {
@@ -92,19 +97,19 @@ test('public page keeps mail and TOTP in separate tabs and forms', () => {
   assert.match(html, /id="mail-query-form"/);
   assert.match(html, /id="totp-query-form"/);
   assert.match(html, /id="totp-secret"/);
-  assert.match(html, />获取 2FA 验证码</);
+  assert.match(html, />保存并生成动态码</);
   assert.doesNotMatch(html, /转换并保存 2FA/);
   assert.doesNotMatch(script, /已转换并同步到管理后台/);
   assert.match(html, /id="totp-view"/);
-  assert.match(html, /styles\.css\?v=20260820-2/);
+  assert.match(html, /styles\.css\?v=20261221-8/);
   assert.match(html, /vendor\/lucide\.js\?v=20260809-7/);
-  assert.match(html, /query\.js\?v=20260820-1/);
+  assert.match(html, /query\.js\?v=20261221-8/);
   assert.match(html, /data-public-view="totp"[\s\S]*?2FA 工具/);
   assert.doesNotMatch(html, /class="twofa-mark"/);
   assert.doesNotMatch(html, /data-lucide="shield-keyhole"/);
   assert.doesNotMatch(html, /id="totp-token"/);
   assert.match(script, /request\('\/api\/query', \{/);
-  assert.match(script, /limit: state\.filter === 'code' \? 1 : 40/);
+  assert.match(script, /limit: state\.filter === 'code' \? 1 : undefined/);
   assert.match(script, /request\('\/api\/query\/totp', \{ entries \}\)/);
   assert.match(script, /const activeTotps = new Map\(\)/);
   assert.match(script, /function renderTotpAvatar/);
@@ -141,7 +146,7 @@ test('public mail lookup supports bounded batches and automatic refresh', () => 
   assert.match(html, /id="mail-batch-tokens"/);
   assert.match(html, /id="mail-batch-result"/);
   assert.match(html, /id="single-code-result"/);
-  assert.match(script, /requestBatchTokens\('\/api\/query\/batch', tokens\)/);
+  assert.match(script, /requestBatchTokens\('\/api\/query\/batch', tokens, \{ keyword: activeBatchKeyword \}\)/);
   assert.match(script, /item\.address \|\| `查询项 \$\{item\.index \+ 1\}`/);
   assert.match(script, /splitQueryTokens\(tokens\)/);
   assert.match(script, /setTimeout\(\(\) => refreshMailBatch\(\)/);

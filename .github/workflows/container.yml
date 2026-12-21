@@ -72,6 +72,7 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: .
+          build-args: APP_REVISION=${{ github.sha }}
           platforms: linux/amd64,linux/arm64
           push: ${{ github.event_name != 'pull_request' }}
           tags: ${{ steps.meta.outputs.tags }}

@@ -5,8 +5,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="robots" content="noindex,nofollow,noarchive">
   <title>mail管理</title>
-  <link rel="icon" type="image/svg+xml" href="/assets/mail-favicon.svg?v=20260815-1">
-  <link rel="stylesheet" href="/assets/admin-design.css?v=20260816-2">
+  <link rel="icon" type="image/svg+xml" href="/assets/public-mail-favicon.svg?v=20260815-2">
+  <link rel="stylesheet" href="/assets/theme.css?v=20261221-1">
+  <link rel="stylesheet" href="/assets/admin-design.css?v=20261221-6">
 </head>
 <body>
   <div class="admin-shell">
@@ -18,13 +19,21 @@
       <nav class="nav" aria-label="后台导航">
         <button class="active" data-section="overview" title="概览"><span class="nav-symbol tone-overview" aria-hidden="true">▦</span><span>概览</span></button>
         <button data-section="mailboxes" title="母邮箱"><span class="nav-symbol" aria-hidden="true">📥</span><span>母邮箱</span></button>
-        <button data-section="aliases" title="子邮箱"><span class="nav-symbol tone-alias" aria-hidden="true">@</span><span>子邮箱</span></button>
+        <button data-section="aliases" title="子邮箱"><span class="nav-symbol" aria-hidden="true">📬</span><span>子邮箱</span></button>
         <button data-section="totp-entries" title="2FA 管理"><span class="nav-symbol" aria-hidden="true">🔐</span><span>2FA 管理</span></button>
         <button data-section="messages" title="收件记录"><span class="nav-symbol" aria-hidden="true">📋</span><span>收件记录</span></button>
+        <details class="api-nav" open>
+          <summary><img class="nav-symbol" src="/assets/icons/api/api.svg" alt="">API 管理</summary>
+          <button data-section="api-query" title="查询 API"><img class="nav-symbol" src="/assets/icons/api/query.svg" alt=""><span>查询 API</span></button>
+          <button data-section="api-manage" title="管理 API"><img class="nav-symbol" src="/assets/icons/api/manage.svg" alt=""><span>管理 API</span></button>
+          <button data-section="api-provider" title="第三方 API 接入"><img class="nav-symbol" src="/assets/icons/api/provider.svg" alt=""><span>第三方 API 接入</span></button>
+        </details>
         <button data-section="security" title="安全设置"><span class="nav-symbol" aria-hidden="true">🔑</span><span>安全设置</span></button>
+        <button data-section="logs" title="日志中心"><span class="nav-symbol" aria-hidden="true">📒</span><span>日志中心</span></button>
+        <button data-section="system" title="系统设置"><span class="nav-symbol" aria-hidden="true">⚙️</span><span>系统设置</span></button>
       </nav>
       <div class="sidebar-bottom">
-        <span class="admin-version">v1.0.1 · 管理后台</span>
+        <span class="admin-version"><span data-version></span> · 管理后台</span>
         <button id="logout" class="btn btn-secondary"><i data-lucide="log-out" class="icon"></i><span>退出登录</span></button>
       </div>
     </aside>
@@ -56,8 +65,9 @@
             <div><h2>主页概览</h2><p>查看邮箱接入、查询使用、邮件同步和管理安全状态。</p></div>
             <button id="refresh" class="btn btn-secondary"><i data-lucide="refresh-cw" class="icon"></i><span>刷新数据</span></button>
           </div>
+          <div id="ops-summary" class="head-actions" aria-live="polite"></div>
           <div id="stats" class="stats" aria-live="polite">
-            <button type="button" class="stat overview-stat tone-teal" data-overview-action="messages" aria-label="今日收信，点击查看详情">
+            <button type="button" class="stat overview-stat tone-primary" data-overview-action="messages" aria-label="今日收信，点击查看详情">
               <div class="stat-head"><div><div class="stat-label">今日收信</div><div class="stat-value">--</div></div><span class="stat-icon" aria-hidden="true">📨</span></div>
               <div class="stat-footer"><span class="stat-change neutral">正在加载真实数据</span></div>
             </button>
@@ -101,7 +111,9 @@
           </div>
           <div class="card management-card paged-card">
             <div class="card-header"><div><h3>母邮箱列表</h3><span class="card-subtitle">连接参数由服务器安全预设</span></div><span id="account-count" class="list-count"></span></div>
-            <div class="management-toolbar"><div class="field search-field"><label class="sr-only" for="account-search">搜索母邮箱</label><i data-lucide="search" class="icon"></i><input id="account-search" type="search" placeholder="搜索邮箱地址、服务商或连接状态"></div></div>
+            <div class="management-toolbar"><div class="field search-field"><label class="sr-only" for="account-search">搜索母邮箱</label><i data-lucide="search" class="icon"></i><input id="account-search" type="search" placeholder="搜索邮箱地址、服务商或连接状态"></div>
+              <label class="field"><select id="account-status-filter" aria-label="母邮箱状态"><option value="">全部状态</option><option value="error">连接异常</option><option value="pending">待授权</option><option value="paused">已暂停</option></select></label></div>
+            <div class="bulk-controls" hidden><span></span> <button class="btn btn-secondary" data-enabled="true">启用</button> <button class="btn btn-secondary" data-enabled="false">停用</button></div>
             <div id="accounts-table" class="table-wrap paged-table-wrap"></div>
             <div id="accounts-pagination" class="admin-pagination" aria-live="polite"></div>
           </div>
@@ -110,15 +122,16 @@
         <section id="aliases" class="section">
           <div class="section-head">
             <div><h2>子邮箱管理</h2><p>管理公开查询使用的子邮箱、独立查询密钥和启用状态。</p></div>
-            <div class="head-actions"><button id="import-aliases" class="btn btn-secondary"><i data-lucide="upload" class="icon"></i><span>批量导入</span></button><button id="export-new-aliases" class="btn btn-secondary"><i data-lucide="download" class="icon"></i><span>导出新增</span></button><button id="export-all-aliases" class="btn btn-secondary"><i data-lucide="archive" class="icon"></i><span>导出全部</span></button><button id="add-alias" class="btn btn-primary"><i data-lucide="plus" class="icon"></i><span>添加子邮箱</span></button></div>
+            <div class="head-actions"><button id="import-aliases" class="btn btn-secondary"><i data-lucide="upload" class="icon"></i><span>批量导入</span></button><details class="export-menu"><summary class="btn btn-secondary"><i data-lucide="download" class="icon"></i>导出 ▾</summary><div><button id="export-new-aliases" class="btn btn-secondary"><i data-lucide="download" class="icon"></i><span>导出新增</span></button><button id="export-all-aliases" class="btn btn-secondary"><i data-lucide="archive" class="icon"></i><span>导出全部</span></button></div></details><button id="add-alias" class="btn btn-primary"><i data-lucide="plus" class="icon"></i><span>添加子邮箱</span></button></div>
           </div>
           <div id="alias-stats" class="compact-stats"></div>
           <div class="card management-card paged-card">
-            <div class="card-header"><div><h3>子邮箱列表</h3><span class="card-subtitle">查询密钥仅在管理员确认后显示</span></div><span id="alias-count" class="list-count"></span></div>
+            <div class="card-header"><div><h3>子邮箱列表</h3><span class="card-subtitle">点击「查看密钥」可查看单个子邮箱的查询密钥</span></div><span id="alias-count" class="list-count"></span></div>
             <div class="management-toolbar alias-toolbar">
               <div class="field search-field"><label class="sr-only" for="alias-search">搜索子邮箱</label><i data-lucide="search" class="icon"></i><input id="alias-search" type="search" placeholder="搜索子邮箱或备注"></div>
-              <div class="toolbar-filters"><label class="field compact-field"><span class="sr-only">所属母邮箱</span><select id="alias-account-filter"><option value="">全部母邮箱</option></select></label><label class="field compact-field"><span class="sr-only">状态</span><select id="alias-status-filter"><option value="">全部状态</option><option value="enabled">已启用</option><option value="disabled">已停用</option></select></label></div>
+              <div class="toolbar-filters"><label class="field compact-field"><span class="sr-only">所属母邮箱</span><select id="alias-account-filter"><option value="">全部母邮箱</option></select></label><label class="field compact-field"><span class="sr-only">状态</span><select id="alias-status-filter"><option value="">全部状态</option><option value="enabled">已启用</option><option value="disabled">已停用</option><option value="expired">密钥已过期</option></select></label></div>
             </div>
+            <div class="bulk-controls" hidden><span></span> <button class="btn btn-secondary" data-enabled="true">启用</button> <button class="btn btn-secondary" data-enabled="false">停用</button></div>
             <div id="aliases-table" class="table-wrap paged-table-wrap"></div>
             <div id="aliases-pagination" class="admin-pagination" aria-live="polite"></div>
           </div>
@@ -137,18 +150,30 @@
         <section id="messages" class="section">
           <div class="section-head">
             <div><h2>收件记录</h2><p>三栏聚合收件箱，邮件正文仅在点击后按需解密。</p></div>
-            <button id="refresh-inbox" class="btn btn-secondary"><i data-lucide="refresh-cw" class="icon"></i><span>刷新邮件</span></button>
+            <div class="head-actions"><button id="reconcile-button" type="button" class="btn btn-secondary">邮件对账</button><button id="review-mail" type="button" class="btn btn-secondary">核查归属</button><button id="refresh-inbox" class="btn btn-secondary"><i data-lucide="refresh-cw" class="icon"></i><span>刷新邮件</span></button></div>
           </div>
           <div class="card inbox-card">
             <div class="inbox-toolbar"><div class="field search-field"><label class="sr-only" for="message-search">搜索邮件</label><i data-lucide="search" class="icon"></i><input id="message-search" type="search" placeholder="搜索发件人、主题或收件子邮箱"></div><label class="compact-check"><input id="message-code-only" type="checkbox"><span>只看验证码邮件</span></label></div>
             <div class="inbox-shell">
-              <aside class="inbox-mailboxes"><div class="inbox-pane-label"><span>邮箱列表</span><i data-lucide="inboxes" class="icon"></i></div><button class="mailbox-filter active" type="button" data-inbox-account=""><i data-lucide="mails" class="icon"></i><span>全部邮件</span></button><div id="mailbox-tree" class="mailbox-tree"></div><button id="load-more-mailboxes" class="btn btn-secondary btn-block hidden" type="button">加载更多邮箱</button></aside>
+              <aside class="inbox-mailboxes"><div class="inbox-pane-label"><span>邮箱列表</span><i data-lucide="inboxes" class="icon"></i></div><button class="mailbox-filter active" aria-pressed="true" type="button" data-inbox-account=""><i data-lucide="mails" class="icon"></i><span>全部邮件</span></button><div id="mailbox-tree" class="mailbox-tree"></div><button id="load-more-mailboxes" class="btn btn-secondary btn-block hidden" type="button">加载更多邮箱</button></aside>
               <section class="inbox-list"><div class="inbox-pane-label"><span>收件箱</span><i data-lucide="mail" class="icon"></i></div><div id="inbox-message-list" class="inbox-message-list"><div class="empty">正在加载邮件</div></div><button id="load-more-messages" class="btn btn-secondary btn-block hidden" type="button">加载更多邮件</button></section>
               <article id="inbox-message-detail" class="inbox-detail"><div class="inbox-detail-empty"><i data-lucide="mail-open" class="icon"></i><strong>选择一封邮件</strong><span>邮件正文将在这里按需加载</span></div></article>
             </div>
           </div>
         </section>
 
+        <section class="section" id="logs">
+          <div class="section-head"><div><h2>日志中心</h2><p>管理员操作、查询、同步与接口调用</p></div></div>
+          <div class="card"><form class="management-toolbar"><label class="field"><input name="keyword" type="search" placeholder="操作者、操作、对象或详情" aria-label="搜索日志"></label>
+              <label class="field"><input name="from" type="date" aria-label="起始日期"></label>
+              <label class="field"><input name="to" type="date" aria-label="结束日期"></label>
+              <label class="field"><select name="result" aria-label="操作结果"><option value="">所有结果</option><option value="error">异常记录</option><option value="other">其他记录</option></select></label><button class="btn btn-secondary">筛选</button></form>
+            <div class="table-wrap"></div><div class="admin-pagination"></div></div>
+        </section>
+        <section class="section" id="system"></section>
+        <section class="section" id="api-query"></section>
+        <section class="section" id="api-manage"></section>
+        <section class="section" id="api-provider"></section>
         <section id="security" class="section">
           <div class="section-head"><div><h2>安全设置</h2><p>管理管理员登录保护、密码和已登录设备。</p></div></div>
           <div id="security-summary" class="security-summary"></div>
@@ -165,6 +190,9 @@
   <div id="modal-root"></div>
   <div id="toast" class="toast hidden" role="status"></div>
   <script src="/assets/vendor/lucide.js?v=20260809-7"></script>
-  <script src="/assets/admin.js?v=20260816-2"></script>
+  <script src="/assets/version.js?v=20261221-5"></script>
+  <script src="/assets/operations.js?v=20261221-6"></script>
+  <script src="/assets/integrations.js?v=20261221-5"></script>
+  <script src="/assets/admin.js?v=20261221-6"></script>
 </body>
 </html>

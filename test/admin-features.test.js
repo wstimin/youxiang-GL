@@ -10,6 +10,24 @@ const admin = fs.readFileSync('public/admin.js', 'utf8');
 const adminHtml = fs.readFileSync('public/admin.html', 'utf8');
 const adminDesign = fs.readFileSync('public/admin-design.css', 'utf8');
 
+test('public, sign-in and admin pages share the CodeMail palette', () => {
+  const palette = fs.readFileSync('public/theme.css', 'utf8');
+  const pages = [
+    ['index', 'styles'],
+    ['login', 'login-design'],
+    ['admin', 'admin-design']
+  ];
+  for (const [page, sheet] of pages) {
+    const html = fs.readFileSync(`public/${page}.html`, 'utf8');
+    const css = fs.readFileSync(`public/${sheet}.css`, 'utf8');
+    assert.match(html, /href="\/assets\/theme\.css\?v=20261221-1"/);
+    assert.match(css, /var\(--design-action\)/);
+    for (const [, name] of css.matchAll(/var\((--design-[\w-]+)\)/g)) {
+      assert.ok(palette.includes(`${name}:`), `${sheet} references missing ${name}`);
+    }
+  }
+});
+
 test('mail, alias, and TOTP records have scoped edit routes', () => {
   const mailEdit = server.slice(
     server.indexOf("app.patch('/api/admin/mail-account/:id'"),
@@ -27,9 +45,10 @@ test('mail, alias, and TOTP records have scoped edit routes', () => {
   assert.match(mailEdit, /suppliedPassword \|\| decrypt\(current\.rows\[0\]\.app_password_encrypted\)/);
   assert.doesNotMatch(mailEdit, /enabled = TRUE/);
   assert.match(mailEdit, /mail_account_edited/);
-  assert.match(aliasEdit, /label = \$3/);
-  assert.match(aliasEdit, /WHEN \$4 = 'keep' THEN token_expires_at/);
-  assert.doesNotMatch(aliasEdit, /token_digest|token_encrypted|token_hint/);
+  assert.match(aliasEdit, /label = \$1/);
+  assert.match(aliasEdit, /WHEN \$2 = 'keep' THEN token_expires_at/);
+  assert.match(aliasEdit, /if \(changed && req.body.confirmRebind !== true\)/);
+  assert.match(aliasEdit, /if \(changed\) \{[\s\S]+assignment_locked = TRUE, alias_id = NULL[\s\S]+token_digest = \$3/);
   assert.match(aliasEdit, /alias_edited/);
   assert.match(totpEdit, /SET issuer = \$1, account_name = \$2/);
   assert.doesNotMatch(totpEdit, /secret_encrypted|secret_fingerprint/);
@@ -42,7 +61,8 @@ test('mail, alias, and TOTP records have scoped edit routes', () => {
   assert.match(admin, /page-title'\)\.textContent = button\.title/);
   assert.match(adminHtml, /data-section="overview"[^>]*>[\s\S]*?class="nav-symbol tone-overview"[^>]*>▦</);
   assert.match(adminHtml, /data-section="mailboxes"[^>]*>[\s\S]*?class="nav-symbol"[^>]*>📥</);
-  assert.match(adminHtml, /data-section="aliases"[^>]*>[\s\S]*?class="nav-symbol tone-alias"[^>]*>@</);
+  assert.match(adminHtml, /data-section="aliases"[^>]*>\s*<span class="nav-symbol"[^>]*>📬</);
+  assert.match(admin, /class="alias-mark" aria-hidden="true">📬</);
   assert.match(adminHtml, /data-section="totp-entries"[^>]*>[\s\S]*?class="nav-symbol"[^>]*>🔐</);
   assert.match(adminHtml, /data-section="messages"[^>]*>[\s\S]*?class="nav-symbol"[^>]*>📋</);
   assert.match(adminHtml, /data-section="security"[^>]*>[\s\S]*?class="nav-symbol"[^>]*>🔑</);
@@ -50,12 +70,13 @@ test('mail, alias, and TOTP records have scoped edit routes', () => {
   assert.match(adminHtml, /class="admin-presence"/);
   assert.match(adminHtml, /id="unmatched-table"/);
   assert.match(adminHtml, /vendor\/lucide\.js\?v=20260809-7/);
-  assert.match(adminHtml, /admin\.js\?v=20260816-2/);
-  assert.match(adminHtml, /admin-design\.css\?v=20260816-2/);
+  assert.match(adminHtml, /admin\.js\?v=20261221-6/);
+  assert.match(adminHtml, /operations\.js\?v=20261221-6/);
+  assert.match(adminHtml, /admin-design\.css\?v=20261221-6/);
   assert.doesNotMatch(adminHtml, /styles\.css/);
   assert.match(adminHtml, />管理中心</);
   assert.match(adminHtml, /<title>mail管理<\/title>/);
-  assert.match(adminHtml, /mail-favicon\.svg\?v=20260815-1/);
+  assert.match(adminHtml, /public-mail-favicon\.svg\?v=20260815-2/);
   assert.match(adminHtml, />邮箱管理后台</);
   assert.match(adminHtml, />子邮箱</);
   assert.match(adminHtml, />安全设置</);
@@ -133,10 +154,40 @@ test('overview cards and page actions expose existing admin functions', () => {
   assert.match(server, /AS codes_extracted_yesterday/);
   assert.match(server, /AS totp_accounts/);
   assert.match(server, /AS totp_created_today/);
-  assert.match(server, /FROM mail_messages WHERE code_encrypted IS NOT NULL/);
+  assert.match(server, /FROM mail_messages WHERE code_expires_at IS NOT NULL/);
   assert.match(adminDesign, /\.stat-change\.up/);
   assert.match(adminDesign, /\.stat-change\.down/);
   assert.match(adminDesign, /\.stat-change\.neutral/);
+});
+
+test('admin inbox selects one row immediately and ignores superseded requests per pane', async () => {
+  const inbox = { requests: {} };
+  const pending = {};
+  const api = (url, { signal }) => new Promise(resolve => { pending[url] = { resolve, signal }; });
+  const source = admin.slice(admin.indexOf('async function requestInbox('), admin.indexOf('function clearInboxDetail('));
+  const { requestInbox, selectInboxRow } = require('node:vm').runInNewContext(
+    source + '\n({ requestInbox, selectInboxRow })', { inbox, api, AbortController }
+  );
+  const rows = [['active'], []].map(classes => ({
+    classList: { add: key => classes.push(key), remove: key => classes.splice(classes.indexOf(key), 1), contains: key => classes.includes(key) },
+    setAttribute(key, value) { this[key] = value; }
+  }));
+  const pane = { querySelector: () => rows.find(row => row.classList.contains('active')) };
+  const first = requestInbox('messages', 'first');
+  const other = requestInbox('accounts', 'accounts');
+  selectInboxRow(pane, rows[1]);
+  assert.deepEqual(rows.map(row => row.classList.contains('active')), [false, true]);
+  assert.deepEqual(rows.map(row => row['aria-pressed']), ['false', 'true']);
+  const last = requestInbox('messages', 'last');
+  assert.equal(pending.first.signal.aborted, true);
+  assert.equal(pending.accounts.signal.aborted, false);
+  pending.last.resolve('new');
+  assert.equal(await last, 'new');
+  pending.first.resolve('stale');
+  assert.equal(await first, null);
+  pending.accounts.resolve('accounts');
+  assert.equal(await other, 'accounts');
+  assert.deepEqual(inbox.requests, {});
 });
 
 test('admin mail views show parsed sender names instead of raw addresses', () => {
@@ -148,7 +199,7 @@ test('admin mail views show parsed sender names instead of raw addresses', () =>
   assert.match(server, /detail: `\$\{publicSenderName\(row\.sender\)\}/);
 });
 
-test('alias secret exports track first downloads without coupling to token changes', () => {
+test('alias secret exports track downloads by key version', () => {
   const exportRoute = server.slice(
     server.indexOf("app.get('/api/admin/aliases/export'"),
     server.indexOf("app.post('/api/admin/aliases/import'")
@@ -170,7 +221,9 @@ test('alias secret exports track first downloads without coupling to token chang
   assert.match(exportRoute, /UPDATE aliases SET exported_at = NOW\(\)/);
   assert.match(exportRoute, /res\.json\(\{ ok: true, confirmed: updated\.rowCount \}\)/);
   assert.doesNotMatch(exportRoute, /res\.json\([^)]*token_encrypted/);
-  assert.doesNotMatch(regenerateRoute, /exported_at/);
+  assert.match(regenerateRoute, /key_version = key_version \+ 1, exported_at = NULL/);
+  assert.match(exportRoute, /key_version = COALESCE\(batch.version, 1\)/);
+  assert.doesNotMatch(regenerateRoute, /enabled = TRUE/);
   assert.match(admin, /`\$\{row\.address\}--\$\{row\.token\}`/);
   assert.match(admin, /text\/plain;charset=utf-8/);
   assert.match(adminHtml, /id="export-new-aliases"/);
@@ -178,7 +231,7 @@ test('alias secret exports track first downloads without coupling to token chang
   assert.match(admin, /aliases\/export\?mode=\$\{mode\}/);
   assert.match(admin, /aliases\/export\/confirm/);
   assert.match(admin, /aliasIds: data\.created\.map\(\(row\) => row\.id\)/);
-  assert.match(server, /created\.push\(\{ id: result\.rows\[0\]\.id, address, token \}\)/);
+  assert.match(server, /created\.push\(\{ \.\.\.entry\.alias, token: entry\.token \}\)/);
   assert.match(admin, /downloadText\(`icloud-hq-aliases-\$\{new Date\(\)\.toISOString\(\)\.slice\(0, 10\)\}\.txt`, formatAliasSecrets\(data\.created\)\)/);
   assert.match(admin, /downloadText\(`icloud-hq-aliases-\$\{suffix\}-\$\{new Date\(\)\.toISOString\(\)\.slice\(0, 10\)\}\.txt`, formatAliasSecrets\(data\.aliases\)\)/);
 });
@@ -209,12 +262,13 @@ test('mail accounts support fixed iCloud, Gmail, and Outlook provider presets', 
   assert.match(schema, /provider TEXT NOT NULL DEFAULT 'icloud'/);
   assert.match(schema, /LOWER\(host\) = 'imap\.gmail\.com'/);
   assert.match(schema, /'outlook\.office365\.com', 'imap-mail\.outlook\.com'/);
-  assert.match(server, /icloud: \{ host: 'imap\.mail\.me\.com', port: 993, secure: true \}/);
-  assert.match(server, /gmail: \{ host: 'imap\.gmail\.com', port: 993, secure: true \}/);
-  assert.match(server, /outlook: \{ host: 'outlook\.office365\.com', port: 993, secure: true \}/);
+  const mailboxes = fs.readFileSync('src/mailboxes.js', 'utf8');
+  assert.match(mailboxes, /icloud: \{ host: 'imap\.mail\.me\.com', port: 993, secure: true \}/);
+  assert.match(mailboxes, /gmail: \{ host: 'imap\.gmail\.com', port: 993, secure: true \}/);
+  assert.match(mailboxes, /outlook: \{ host: 'outlook\.office365\.com', port: 993, secure: true \}/);
   assert.match(createRoute, /const config = mailAccountConfig\(req\.body\)/);
   assert.doesNotMatch(createRoute, /req\.body\.host|req\.body\.port/);
-  assert.match(editRoute, /config\.provider !== current\.rows\[0\]\.provider && !suppliedPassword/);
+  assert.match(editRoute, /config\.provider !== current\.rows\[0\]\.provider \|\| email !== current\.rows\[0\]\.email/);
   assert.match(admin, /id="account-provider"/);
   assert.match(admin, /id="edit-account-provider"/);
   assert.match(admin, /Google 应用专用密码/);
@@ -222,7 +276,7 @@ test('mail accounts support fixed iCloud, Gmail, and Outlook provider presets', 
   assert.doesNotMatch(admin, /id="account-host"|id="account-port"/);
 });
 
-test('mail authorization passwords require administrator confirmation before reveal', () => {
+test('mail authorization passwords are fetched on demand under an active admin session', () => {
   const revealRoute = server.slice(
     server.indexOf("app.post('/api/admin/mail-account/:id/secrets'"),
     server.indexOf("app.post('/api/admin/mail-account/:id/toggle'")
@@ -232,14 +286,19 @@ test('mail authorization passwords require administrator confirmation before rev
     server.indexOf("app.post('/api/admin/sessions/revoke-others'")
   );
 
-  assert.match(revealRoute, /noStore\(res\)/);
-  assert.match(revealRoute, /verifyPassword/);
-  assert.match(revealRoute, /mail_account_secret_reveal_failed/);
+  assert.match(server, /function adminApi\(handler\)[\s\S]+?noStore\(res\);\s+try \{ await handler/);
+  assert.match(revealRoute, /\.\.\.adminApi\(/);
+  assert.match(server, /adminNetwork, sessionAuth, csrf/);
+  assert.match(server, /s\.expires_at > NOW\(\) AND u\.role = 'admin'/);
+  assert.match(revealRoute, /rateLimit\(/);
+  assert.doesNotMatch(revealRoute, /verifyPassword|password_hash|req\.body\.password/);
   assert.match(revealRoute, /mail_account_secret_revealed/);
   assert.match(revealRoute, /appPassword: decrypt\(account\.app_password_encrypted\)/);
   assert.doesNotMatch(stateRoute, /app_password_encrypted|appPassword:/);
   assert.match(admin, /data-account-secrets/);
-  assert.match(admin, /当前管理员登录密码/);
+  assert.doesNotMatch(admin, /account-secrets-password|当前管理员登录密码/);
+  assert.match(admin, /if \(pending\.isConnected\) render\(data\)/);
+  assert.match(server, /verifyPassword\(currentPassword,/);
   assert.match(admin, /copy-app-password/);
 });
 

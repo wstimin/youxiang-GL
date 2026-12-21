@@ -1,7 +1,10 @@
 'use strict';
 
 const state = { data: null, csrfToken: '', importPollTimer: null, activeSection: 'overview' };
-const inbox = { accountId: '', cursor: '', accountPage: 1, accountHasMore: false, messageHasMore: false, loading: false };
+const inbox = {
+  accountId: '', selectedId: '', cursor: '', accountPage: 1, accounts: [],
+  requests: {}, listKey: '', paged: false
+};
 const adminPagination = {
   accounts: { resource: 'accounts', page: 1, pageSize: 10, total: 0, totalPages: 1, rows: [] },
   aliases: { resource: 'aliases', page: 1, pageSize: 10, total: 0, totalPages: 1, rows: [] },
@@ -137,16 +140,32 @@ function renderPagination(targetId, key) {
   target.innerHTML = `<div class="pagination-meta"><span class="pagination-summary">共 <strong>${pagination.total}</strong> 条 · 第 <strong>${pagination.page}</strong> / ${pagination.totalPages} 页</span><label class="pagination-size"><span>每页</span><select data-admin-page-size="${key}">${pageSizeOptions}</select><span>条</span></label></div><div class="pagination-actions"><button class="btn btn-secondary btn-icon" type="button" data-admin-pagination="${key}" data-admin-page="1" title="首页" aria-label="首页" ${pagination.page <= 1 ? 'disabled' : ''}><i data-lucide="chevrons-left" class="icon"></i></button><button class="btn btn-secondary btn-icon" type="button" data-admin-pagination="${key}" data-admin-page="${pagination.page - 1}" title="上一页" aria-label="上一页" ${pagination.page <= 1 ? 'disabled' : ''}><i data-lucide="chevron-left" class="icon"></i></button><div class="pagination-pages">${pageButtons}</div><button class="btn btn-secondary btn-icon" type="button" data-admin-pagination="${key}" data-admin-page="${pagination.page + 1}" title="下一页" aria-label="下一页" ${pagination.page >= pagination.totalPages ? 'disabled' : ''}><i data-lucide="chevron-right" class="icon"></i></button><button class="btn btn-secondary btn-icon" type="button" data-admin-pagination="${key}" data-admin-page="${pagination.totalPages}" title="末页" aria-label="末页" ${pagination.page >= pagination.totalPages ? 'disabled' : ''}><i data-lucide="chevrons-right" class="icon"></i></button></div>`;
 }
 
+function labelTable(root) {
+  const headers = Array.from(root.querySelectorAll('th'), th => th.textContent);
+  root.querySelectorAll('tbody tr').forEach(row => {
+    Array.from(row.cells).forEach((cell, i) => { cell.dataset.label = headers[i]; });
+  });
+}
+
 function renderServerTable({ key, tableId, paginationId, headers, rowRenderer }) {
   const pagination = adminPagination[key];
   document.querySelector(`#${tableId}`).innerHTML = table(headers, pagination.rows.map(rowRenderer));
+  const root = document.getElementById(tableId);
+  labelTable(root);
+  if (key === 'accounts' || key === 'aliases') bindBulk(root, key, pagination.rows);
+  if (key === 'unmatched') root.querySelectorAll('[data-assign]').forEach((button,i) => {
+    button.onclick = () => reviewUnmatched(pagination.rows[i]).catch(error => toastMessage(error.message));
+  });
   renderPagination(paginationId, key);
 }
 
 function adminListParams(key) {
   const pagination = adminPagination[key];
   const params = new URLSearchParams({ page: String(pagination.page), pageSize: String(pagination.pageSize) });
-  if (key === 'accounts') params.set('keyword', document.querySelector('#account-search')?.value.trim() || '');
+  if (key === 'accounts') {
+    params.set('keyword', document.querySelector('#account-search')?.value.trim() || '');
+    params.set('status', document.querySelector('#account-status-filter').value);
+  }
   if (key === 'aliases') {
     params.set('keyword', document.querySelector('#alias-search')?.value.trim() || '');
     params.set('accountId', document.querySelector('#alias-account-filter')?.value || '');
@@ -222,6 +241,13 @@ const auditActionLabels = Object.freeze({
   aliases_export_prepared: '已准备邮箱密钥导出',
   aliases_exported: '已导出邮箱密钥',
   aliases_imported: '已批量导入邮箱',
+  alias_rebound: '已更换子邮箱绑定',
+  mail_sync_completed: '收信同步完成',
+  mail_sync_failed: '收信同步失败',
+  mail_quarantine: '已隔离争议邮件',
+  mail_assigned: '已核实邮件归属',
+  system_settings: '已更新系统设置',
+  release_check: '检查系统更新',
   alias_token_regenerated: '已重置查询密钥',
   alias_toggled: '已切换邮箱状态',
   alias_secrets_reveal_failed: '查看查询密钥失败',
@@ -298,10 +324,6 @@ function mailErrorLabel(error) {
   return `邮箱同步失败：${value}`;
 }
 
-function matches(value, query) {
-  return String(value || '').toLowerCase().includes(query);
-}
-
 function totpPlatform(issuer) {
   const value = String(issuer || '').trim();
   const normalized = value.toLowerCase();
@@ -339,7 +361,7 @@ const mailProviderDetails = Object.freeze({
     host: 'outlook.office365.com:993',
     passwordLabel: 'Outlook IMAP 授权密码',
     passwordPlaceholder: '密码或应用专用密码',
-    help: '仅支持允许传统 IMAP 凭据登录的账户。强制现代认证的 Microsoft 账户或企业租户需要 OAuth，本版本暂不支持。'
+    help: '强制现代认证的 Microsoft 账户或企业租户需要 OAuth。可直接使用下方微软授权，无需填写密码。'
   }
 });
 
@@ -364,7 +386,19 @@ function updateMailProviderFields(prefix, options = {}) {
     ? '留空表示不修改'
     : detail.passwordPlaceholder;
   document.querySelector(`#${prefix}-imap`).value = detail.host;
-  document.querySelector(`#${prefix}-help`).textContent = detail.help;
+  const help = document.querySelector(`#${prefix}-help`);
+  help.textContent = detail.help;
+  if (provider==='outlook') {
+    const button = document.createElement('button');
+    button.className = 'btn btn-secondary';
+    button.type = 'button';
+    button.textContent = '使用 Microsoft 授权';
+    button.onclick = () => {
+      const email = document.querySelector(`#${prefix}-email`);
+      if (email.reportValidity()) startMicrosoft(email.value,'imap');
+    };
+    help.append(' ',button);
+  }
 }
 
 function sessionDevice(userAgent) {
@@ -377,24 +411,13 @@ function sessionDevice(userAgent) {
   return value.slice(0, 70);
 }
 
-function renderMailTrend(messages) {
+function renderMailTrend(days) {
   const target = document.querySelector('#mail-trend');
-  if (!target) return;
-  const formatter = new Intl.DateTimeFormat('zh-CN', { weekday: 'short' });
-  const days = Array.from({ length: 7 }, (_, offset) => {
-    const date = new Date();
-    date.setHours(0, 0, 0, 0);
-    date.setDate(date.getDate() - (6 - offset));
-    const next = new Date(date);
-    next.setDate(next.getDate() + 1);
-    const count = messages.filter((row) => {
-      const received = new Date(row.received_at);
-      return received >= date && received < next;
-    }).length;
-    return { label: formatter.format(date).replace('周', ''), count };
-  });
   const max = Math.max(...days.map((day) => day.count), 1);
-  target.innerHTML = `<div class="trend-chart">${days.map((day) => `<div class="trend-column"><div class="trend-value">${day.count}</div><div class="trend-bar-track"><span style="height:${Math.max(day.count ? 16 : 4, Math.round((day.count / max) * 100))}%"></span></div><div class="trend-label">${escapeHtml(day.label)}</div></div>`).join('')}</div><div class="trend-caption"><span>最近 7 天共收取 <strong>${days.reduce((sum, day) => sum + day.count, 0)}</strong> 封邮件</span><span>仅统计当前可用记录</span></div>`;
+  target.innerHTML = `<div class="trend-chart">${days.map((day) => `<div class="trend-column"><div class="trend-value">${day.count}</div><div class="trend-bar-track"><span></span></div><div class="trend-label">${escapeHtml(day.label)}</div></div>`).join('')}</div><div class="trend-caption"><span>最近 7 天共收取 <strong>${days.reduce((sum, day) => sum + day.count, 0)}</strong> 封邮件</span><span>仅统计当前可用记录</span></div>`;
+  target.querySelectorAll('.trend-bar-track span').forEach((bar, i) => {
+    bar.style.height = (days[i].count / max * 100) + '%';
+  });
 }
 
 function renderSecuritySummary(data) {
@@ -419,6 +442,7 @@ function renderAliasFilters(data) {
 
 function render() {
   const data = state.data;
+  renderNotices(data);
   const metrics = data.metrics || {};
   document.querySelector('#admin-email').textContent = data.admin.email;
   const mailChange = dailyChange(metrics.mail_received_today, metrics.mail_received_yesterday);
@@ -426,47 +450,41 @@ function render() {
   const aliasesCreatedLast7Days = Number(metrics.aliases_created_last_7_days || 0);
   const totpCreatedToday = Number(metrics.totp_created_today || 0);
   document.querySelector('#stats').innerHTML = [
-    ['📨', '今日收信', metrics.mail_received_today, mailChange.text, mailChange.tone, 'teal', 'messages'],
+    ['📨', '今日收信', metrics.mail_received_today, mailChange.text, mailChange.tone, 'primary', 'messages'],
     ['📬', '活跃邮箱', metrics.active_aliases, aliasesCreatedLast7Days ? `↑ 近 7 日新增 ${formatCount(aliasesCreatedLast7Days)}` : '近 7 日暂无新增', aliasesCreatedLast7Days ? 'up' : 'neutral', 'blue', 'enabled-aliases'],
     ['🔢', '验证码提取', metrics.codes_extracted_today, codeChange.text, codeChange.tone, 'green', 'code-messages'],
     ['🔐', '2FA 账号', metrics.totp_accounts, totpCreatedToday ? `↑ 今日新增 ${formatCount(totpCreatedToday)}` : '今日暂无新增', totpCreatedToday ? 'up' : 'neutral', 'orange', 'totp-entries']
   ].map(([icon, label, value, detail, detailTone, tone, action]) => `<button type="button" class="stat overview-stat tone-${tone}" data-overview-action="${action}" aria-label="${label}，点击查看详情"><div class="stat-head"><div><div class="stat-label">${label}</div><div class="stat-value">${formatCount(value)}</div></div><span class="stat-icon" aria-hidden="true">${icon}</span></div><div class="stat-footer"><span class="stat-change ${detailTone}">${escapeHtml(detail)}</span></div></button>`).join('');
 
   const worker = data.runtime.find((row) => row.service === 'worker');
-  const workerFresh = Boolean(worker?.fresh);
-  document.querySelector('#runtime-summary').textContent = workerFresh ? '所有核心服务正常' : '邮件 Worker 需要检查';
+  const workerFresh = Boolean(worker?.fresh && worker.status !== 'error');
+  document.querySelector('#runtime-summary').textContent = workerFresh ? (data.metrics.errors ? `${data.metrics.errors} 个母邮箱连接异常` : '所有核心服务正常') : '邮件 Worker 需要检查';
   document.querySelector('#runtime-status').innerHTML = [
     ['server', 'Web 服务', true, '后台接口已连接'],
     ['database', 'PostgreSQL', true, '数据库查询正常'],
     ['radio-tower', '邮件 Worker', workerFresh, workerFresh ? `最近心跳 ${formatDate(worker.heartbeat_at)}` : '未检测到近期心跳']
   ].map(([icon, label, healthy, detail]) => `<div class="status-item"><span class="status-service-icon"><i data-lucide="${icon}"></i></span><div><strong><span class="status-dot${healthy ? '' : ' warn'}"></span>${label}</strong><span class="muted">${escapeHtml(detail)}</span></div><span class="badge${healthy ? '' : ' error'}">${healthy ? '正常' : '注意'}</span></div>`).join('');
 
-  renderMailTrend(data.recent);
+  renderMailTrend(data.trend);
   renderSecuritySummary(data);
   renderAliasFilters(data);
-  const messageQuery = document.querySelector('#message-search').value.trim().toLowerCase();
-  const filteredMessages = data.recent.filter((row) => matches(row.address, messageQuery) || matches(row.sender, messageQuery) || matches(row.subject, messageQuery));
   document.querySelector('#account-count').textContent = `${adminPagination.accounts.total} 个母邮箱`;
   document.querySelector('#alias-count').textContent = `${adminPagination.aliases.total} 条`;
   document.querySelector('#totp-count').textContent = `${adminPagination.totp.total} 条`;
   document.querySelector('#alias-stats').innerHTML = [
-    ['layers-3', '子邮箱总数', metrics.total_aliases, 'teal'],
+    ['layers-3', '子邮箱总数', metrics.total_aliases, 'primary'],
     ['circle-check-big', '已启用', metrics.active_aliases, 'green'],
     ['circle-pause', '已停用', metrics.disabled_aliases, 'orange'],
     ['key-round', '可恢复密钥', metrics.recoverable_aliases, 'blue']
   ].map(([icon, label, value, tone]) => `<div class="compact-stat tone-${tone}"><span><i data-lucide="${icon}"></i>${label}</span><strong>${value}</strong></div>`).join('');
-  const messageCount = document.querySelector('#message-count');
-  if (messageCount) messageCount.textContent = `${filteredMessages.length}/${data.recent.length} 条`;
 
   const recentRows = data.recent.slice(0, 10).map((row) => `<tr><td>${escapeHtml(row.address || '未匹配')}</td><td>${escapeHtml(formatFolders(row.mailbox_paths))}</td><td>${escapeHtml(senderDisplayName(row.sender))}</td><td>${escapeHtml(row.subject)}</td><td>${formatDate(row.received_at)}</td></tr>`);
   document.querySelector('#overview-recent').innerHTML = table(['邮箱', '文件夹', '发件人', '主题', '收到时间'], recentRows);
-  const legacyMessageTable = document.querySelector('#messages-table');
-  if (legacyMessageTable) legacyMessageTable.innerHTML = table(['邮箱', '发件人', '主题', '收到时间'], filteredMessages.map((row) => `<tr><td>${escapeHtml(row.address || '未匹配')}</td><td>${escapeHtml(senderDisplayName(row.sender))}</td><td>${escapeHtml(row.subject)}</td><td>${formatDate(row.received_at)}</td></tr>`));
-  renderServerTable({ key: 'unmatched', tableId: 'unmatched-table', paginationId: 'unmatched-pagination', headers: ['文件夹', '发件人', '主题', '收件信息', '收到时间'], rowRenderer: (row) => `<tr><td>${escapeHtml(formatFolders(row.mailbox_paths))}</td><td>${escapeHtml(senderDisplayName(row.sender))}</td><td>${escapeHtml(row.subject)}</td><td>${escapeHtml(row.recipient_headers.slice(0, 120))}</td><td>${formatDate(row.received_at)}</td></tr>` });
+  renderServerTable({ key: 'unmatched', tableId: 'unmatched-table', paginationId: 'unmatched-pagination', headers: ['文件夹', '发件人', '主题', '收到时间', '操作'], rowRenderer: (row) => `<tr><td>${escapeHtml(formatFolders(row.mailbox_paths))}</td><td>${escapeHtml(senderDisplayName(row.sender))}</td><td>${escapeHtml(row.subject)}</td><td>${formatDate(row.received_at)}</td><td><button class="btn btn-secondary" data-assign>核实归属</button></td></tr>` });
   renderServerTable({ key: 'overviewAudit', tableId: 'audit-table', paginationId: 'overview-audit-pagination', headers: ['操作者', '操作', '对象/详情', '时间'], rowRenderer: (row) => `<tr><td>${escapeHtml(auditActorLabel(row.actor))}</td><td>${escapeHtml(auditActionLabel(row.action))}</td><td>${escapeHtml(auditRecordDetail(row))}</td><td>${formatDate(row.created_at)}</td></tr>` });
   renderServerTable({ key: 'securityAudit', tableId: 'security-audit-table', paginationId: 'security-audit-pagination', headers: ['操作者', '操作', '对象/详情', '时间'], rowRenderer: (row) => `<tr><td>${escapeHtml(auditActorLabel(row.actor))}</td><td>${escapeHtml(auditActionLabel(row.action))}</td><td>${escapeHtml(auditRecordDetail(row))}</td><td>${formatDate(row.created_at)}</td></tr>` });
-  renderServerTable({ key: 'accounts', tableId: 'accounts-table', paginationId: 'accounts-pagination', headers: ['母邮箱地址', '服务商', '连接服务器', '状态', '最后同步', '操作'], rowRenderer: (row) => `<tr><td><div class="table-primary"><span class="provider-mark tone-${inferMailProvider(row)}"><i data-lucide="mail"></i></span><div><strong>${escapeHtml(row.email)}</strong>${row.last_error ? `<small class="danger-text">${escapeHtml(mailErrorLabel(row.last_error))}</small>` : '<small>IMAP 接收账户</small>'}</div></div></td><td>${escapeHtml(mailProviderDetails[inferMailProvider(row)].label)}</td><td><span class="mono-value">${escapeHtml(row.host)}:${row.port}</span></td><td>${badge(row.status, row.enabled)}</td><td>${formatDate(row.last_synced_at)}${row.sync_requested_at ? '<br><small class="muted">已加入优先同步队列</small>' : ''}</td><td><div class="actions"><button class="btn btn-secondary btn-icon" title="编辑母邮箱" aria-label="编辑母邮箱" data-account-edit="${row.id}"><i data-lucide="pencil" class="icon"></i></button><button class="btn btn-secondary" data-account-secrets="${row.id}"><i data-lucide="eye" class="icon"></i><span>查看凭据</span></button><button class="btn btn-secondary btn-icon" title="请求同步" aria-label="请求同步" data-account-sync="${row.id}" ${row.enabled ? '' : 'disabled'}><i data-lucide="refresh-cw" class="icon"></i></button><button class="btn btn-secondary" data-account-toggle="${row.id}">${row.enabled ? '暂停' : '启用'}</button><button class="btn btn-danger btn-icon" title="删除" aria-label="删除" data-account-delete="${row.id}"><i data-lucide="trash-2" class="icon"></i></button></div></td></tr>` });
-  renderServerTable({ key: 'aliases', tableId: 'aliases-table', paginationId: 'aliases-pagination', headers: ['子邮箱地址', '备注', '查询密钥', '状态', '最近收信', '操作'], rowRenderer: (row) => `<tr><td><div class="table-primary"><span class="alias-mark">@</span><div><strong>${escapeHtml(row.address)}</strong><small>${escapeHtml(row.mail_account_email || '未关联母邮箱')}</small></div></div></td><td>${escapeHtml(row.label || '-')}</td><td><span class="mono-value">末六位 ${escapeHtml(row.token_hint || '-')}</span>${row.token_recoverable ? '' : '<br><small class="muted">旧密钥不可恢复</small>'}</td><td>${row.enabled ? '<span class="badge">已启用</span>' : '<span class="badge off">已停用</span>'}</td><td>${formatDate(row.last_received_at)}</td><td><div class="actions"><button class="btn btn-secondary btn-icon" data-alias-edit="${row.id}" title="编辑子邮箱" aria-label="编辑子邮箱"><i data-lucide="pencil" class="icon"></i></button><button class="btn btn-secondary" data-alias-secrets="${row.id}"><i data-lucide="eye" class="icon"></i><span>查看密钥</span></button><button class="btn btn-secondary" data-alias-reset="${row.id}">重置密钥</button><button class="btn btn-secondary" data-alias-toggle="${row.id}">${row.enabled ? '停用' : '启用'}</button><button class="btn btn-danger btn-icon" title="删除子邮箱" aria-label="删除子邮箱" data-alias-delete="${row.id}"><i data-lucide="trash-2" class="icon"></i></button></div></td></tr>` });
+  renderServerTable({ key: 'accounts', tableId: 'accounts-table', paginationId: 'accounts-pagination', headers: ['母邮箱地址', '服务商', '连接服务器', '状态', '最后同步', '操作'], rowRenderer: (row) => `<tr><td><div class="table-primary"><span class="provider-mark tone-${inferMailProvider(row)}"><i data-lucide="mail"></i></span><div><strong>${escapeHtml(row.email)}</strong>${row.last_error ? `<small class="danger-text">${escapeHtml(mailErrorLabel(row.last_error))}</small>` : '<small>'+escapeHtml(row.account_label || (row.oauth ? 'Microsoft OAuth' : 'IMAP 接收账户'))+'</small>'}</div></div></td><td>${escapeHtml(mailProviderDetails[inferMailProvider(row)].label)}</td><td><span class="mono-value">${escapeHtml(row.host)}:${row.port}</span></td><td>${row.pending_auth ? '<span class="badge">待授权</span>' : badge(row.status, row.enabled)}</td><td>${formatDate(row.last_synced_at)}${row.last_checked_at ? '<br><small>检查于 '+formatDate(row.last_checked_at)+'</small>' : ''}${row.next_retry_at ? '<br><small>重试于 ' + formatDate(row.next_retry_at) + '</small>' : row.sync_requested_at ? '<br><small class="muted">已加入优先同步队列</small>' : ''}</td><td><div class="actions"><button class="btn btn-secondary btn-icon" title="编辑母邮箱" aria-label="编辑母邮箱" data-account-edit="${row.id}"><i data-lucide="pencil" class="icon"></i></button>${row.pending_auth || row.oauth ? '' : `<button class="btn btn-secondary" data-account-secrets="${row.id}"><i data-lucide="eye" class="icon"></i><span>查看凭据</span></button>`}<button class="btn btn-secondary btn-icon" title="请求同步" aria-label="请求同步" data-account-sync="${row.id}" ${row.enabled ? '' : 'disabled'}><i data-lucide="refresh-cw" class="icon"></i></button><button class="btn btn-secondary" data-backfill="${row.id}" ${row.enabled ? '' : 'disabled'}>补收</button><button class="btn btn-secondary" data-account-toggle="${row.id}" ${row.pending_auth ? 'disabled' : ''}>${row.enabled ? '暂停' : '启用'}</button><button class="btn btn-secondary" data-more="accounts" data-row="${row.id}">更多</button></div></td></tr>` });
+  renderServerTable({ key: 'aliases', tableId: 'aliases-table', paginationId: 'aliases-pagination', headers: ['子邮箱地址', '备注', '查询密钥', '状态', '最近收信', '操作'], rowRenderer: (row) => `<tr><td><div class="table-primary"><span class="alias-mark" aria-hidden="true">📬</span><div><strong>${escapeHtml(row.address)}</strong><small>${escapeHtml(row.mail_account_email || '未关联母邮箱')}</small></div></div></td><td>${escapeHtml(row.label || '-')}</td><td><span class="mono-value">末六位 ${escapeHtml(row.token_hint || '-')}</span>${row.token_recoverable ? '' : '<br><small class="muted">旧密钥不可恢复</small>'}</td><td>${row.token_expires_at && new Date(row.token_expires_at) <= new Date() ? '<span class="badge off">已过期</span>' : row.enabled ? '<span class="badge">已启用</span>' : '<span class="badge off">已停用</span>'}</td><td>${formatDate(row.last_received_at)}</td><td><div class="actions"><button class="btn btn-secondary btn-icon" data-alias-edit="${row.id}" title="编辑子邮箱" aria-label="编辑子邮箱"><i data-lucide="pencil" class="icon"></i></button><button class="btn btn-secondary" data-alias-secrets="${row.id}"><i data-lucide="eye" class="icon"></i><span>查看密钥</span></button><button class="btn btn-secondary" data-alias-toggle="${row.id}">${row.enabled ? '停用' : '启用'}</button><button class="btn btn-secondary" data-more="aliases" data-row="${row.id}">更多</button></div></td></tr>` });
   renderServerTable({ key: 'totp', tableId: 'totp-entries-table', paginationId: 'totp-pagination', headers: ['平台', '账号', '密钥提示', '来源', '最近使用', '操作'], rowRenderer: (row) => `<tr><td><div class="admin-totp-platform">${renderTotpAvatar(row.issuer)}<strong>${escapeHtml(row.issuer || '未命名平台')}</strong></div></td><td>${escapeHtml(row.account_name || '-')}</td><td>末四位 ${escapeHtml(row.secret_hint || '-')}</td><td>${row.legacy_alias_address ? `由旧配置迁移<br><small class="muted">${escapeHtml(row.legacy_alias_address)}</small>` : '前端直接添加'}</td><td>${formatDate(row.last_used_at || row.created_at)}</td><td><div class="actions"><button class="btn btn-secondary btn-icon" data-totp-edit="${row.id}" title="编辑 2FA 备注" aria-label="编辑 2FA 备注"><i data-lucide="pencil" class="icon"></i></button><button class="btn btn-secondary" data-totp-secrets="${row.id}"><i data-lucide="eye" class="icon"></i><span>查看密钥与验证码</span></button><button class="btn btn-danger btn-icon" title="删除 2FA" aria-label="删除 2FA" data-totp-delete="${row.id}"><i data-lucide="trash-2" class="icon"></i></button></div></td></tr>` });
   document.querySelector('#sessions-table').innerHTML = table(['设备', '登录时间', '过期时间', '状态', '操作'], data.sessions.map((row) => `<tr><td><strong>${escapeHtml(sessionDevice(row.user_agent))}</strong></td><td>${formatDate(row.created_at)}</td><td>${formatDate(row.expires_at)}</td><td>${row.current ? '<span class="badge">当前会话</span>' : '<span class="badge off">其他会话</span>'}</td><td>${row.current ? '<span class="muted">正在使用</span>' : `<button class="btn btn-danger" data-session-revoke="${row.session_id}">退出此设备</button>`}</td></tr>`));
 
@@ -494,71 +512,144 @@ function bindPaginationActions() {
   }));
 }
 
+// Each pane accepts only its newest response, even if a previous fetch already completed.
+async function requestInbox(pane, url) {
+  inbox.requests[pane]?.abort();
+  const controller = new AbortController();
+  inbox.requests[pane] = controller;
+  try {
+    const data = await api(url, { signal: controller.signal });
+    return controller.signal.aborted ? null : data;
+  } catch (error) {
+    if (!controller.signal.aborted) throw error;
+    return null;
+  } finally {
+    if (inbox.requests[pane] === controller) delete inbox.requests[pane];
+  }
+}
+
+function selectInboxRow(container, button) {
+  const previous = container.querySelector('.active');
+  if (previous === button) return;
+  previous?.classList.remove('active');
+  previous?.setAttribute('aria-pressed', 'false');
+  button?.classList.add('active');
+  button?.setAttribute('aria-pressed', 'true');
+}
+
+function clearInboxDetail() {
+  inbox.requests.detail?.abort();
+  inbox.selectedId = '';
+  const detail = document.querySelector('#inbox-message-detail');
+  detail.replaceChildren(inbox.emptyDetail.cloneNode(true));
+  detail.scrollTop = 0;
+}
+
 function renderInboxMailboxes(accounts) {
   const tree = document.querySelector('#mailbox-tree');
   if (!tree) return;
-  tree.innerHTML = accounts.map((account) => `<button class="mailbox-account${String(inbox.accountId) === String(account.id) ? ' active' : ''}" type="button" data-inbox-account="${account.id}"><span class="mailbox-account-main"><i data-lucide="inbox" class="icon"></i><strong>${escapeHtml(account.email)}</strong></span><span class="mailbox-account-meta"><span class="badge ${account.enabled ? '' : 'off'}">${escapeHtml(account.sync_status === 'completed' ? '同步完成' : account.sync_status === 'syncing' ? '正在同步' : account.sync_status === 'connecting' ? '正在连接' : account.verification_status === 'login_failed' ? '登录失败' : '等待验证')}</span><small>${account.alias_count} 个邮箱 · ${account.message_count} 封</small></span></button>`).join('') || empty('暂无邮箱');
-  tree.querySelectorAll('[data-inbox-account]').forEach((button) => button.addEventListener('click', () => {
-    inbox.accountId = button.dataset.inboxAccount;
-    inbox.cursor = '';
-    loadInboxMessages().catch((error) => toastMessage(error.message));
-  }));
+  tree.innerHTML = accounts.map((account) => `<button class="mailbox-account" aria-pressed="false" type="button" data-inbox-account="${account.id}"><span class="mailbox-account-main"><i data-lucide="inbox" class="icon"></i><strong>${escapeHtml(account.email)}</strong></span><span class="mailbox-account-meta"><span class="badge ${account.enabled ? '' : 'off'}">${escapeHtml(account.sync_status === 'completed' ? '同步完成' : account.sync_status === 'syncing' ? '正在同步' : account.sync_status === 'connecting' ? '正在连接' : account.verification_status === 'login_failed' ? '登录失败' : '等待验证')}</span><small>${account.alias_count} 个邮箱 · ${account.message_count} 封</small></span></button>`).join('') || empty('暂无邮箱');
+  const pane = tree.closest('.inbox-mailboxes');
+  selectInboxRow(pane, pane.querySelector(`[data-inbox-account="${inbox.accountId}"]`));
   lucide.createIcons();
 }
 
-async function loadInboxMailboxes(reset = false) {
-  if (reset) inbox.accountPage = 1;
-  const keyword = document.querySelector('#message-search')?.value.trim() || '';
-  const data = await api(`/api/admin/mailbox-tree?keyword=${encodeURIComponent(keyword)}&page=${inbox.accountPage}&limit=20`);
-  inbox.accounts = reset ? data.accounts : [...(inbox.accounts || []), ...data.accounts];
-  renderInboxMailboxes(inbox.accounts);
-  inbox.accountHasMore = data.pagination.hasMore;
-  document.querySelector('#load-more-mailboxes')?.classList.toggle('hidden', !inbox.accountHasMore);
+async function loadInboxMailboxes(append = false) {
+  if (append && inbox.requests.accounts) return;
+  const page = append ? inbox.accountPage + 1 : 1;
+  const keyword = document.querySelector('#message-search').value.trim();
+  const data = await requestInbox('accounts', `/api/admin/mailbox-tree?keyword=${encodeURIComponent(keyword)}&page=${page}&limit=20`);
+  if (!data) return;
+  inbox.accountPage = page;
+  document.querySelector('#load-more-mailboxes').classList.toggle('hidden', !data.pagination.hasMore);
+  const accounts = append ? inbox.accounts.concat(data.accounts) : data.accounts;
+  if (inbox.accounts.length && JSON.stringify(accounts) === JSON.stringify(inbox.accounts)) return;
+  inbox.accounts = accounts;
+  renderInboxMailboxes(accounts);
 }
 
 function renderInboxMessages(messages, append = false) {
   const list = document.querySelector('#inbox-message-list');
   if (!list) return;
-  const markup = messages.map((message) => `<button class="inbox-message${String(message.id) === String(inbox.selectedId) ? ' active' : ''}" type="button" data-inbox-message="${message.id}"><div class="inbox-message-head"><strong>${escapeHtml(senderDisplayName(message.sender))}</strong><time>${escapeHtml(formatDate(message.receivedAt))}</time></div><h3>${escapeHtml(message.subject || '无主题')}</h3><p>${escapeHtml(message.bodyPreview || '无邮件摘要')}</p><div class="inbox-message-foot"><span>${escapeHtml(message.mailbox)} · ${escapeHtml(formatFolders(message.folders))}</span></div></button>`).join('');
+  const markup = messages.map((message) => `<button class="inbox-message" aria-pressed="false" type="button" data-inbox-message="${message.id}"><div class="inbox-message-head"><strong>${escapeHtml(senderDisplayName(message.sender))}</strong><time>${escapeHtml(formatDate(message.receivedAt))}</time></div><h3>${escapeHtml(message.subject || '无主题')}</h3><p>${escapeHtml(message.bodyPreview || '无邮件摘要')}</p><div class="inbox-message-foot"><span>${escapeHtml(message.mailbox)} · ${escapeHtml(formatFolders(message.folders))}</span></div></button>`).join('');
   if (!append) list.innerHTML = markup || empty('暂无邮件'); else list.insertAdjacentHTML('beforeend', markup);
-  list.querySelectorAll('[data-inbox-message]').forEach((button) => button.addEventListener('click', () => openInboxMessage(button.dataset.inboxMessage)));
-}
-
-async function loadInboxMessages(append = false) {
-  const list = document.querySelector('#inbox-message-list');
-  if (!list || inbox.loading) return;
-  inbox.loading = true;
-  if (!append) list.innerHTML = '<div class="empty">正在加载邮件</div>';
-  const params = new URLSearchParams({ limit: '40' });
-  if (inbox.accountId) params.set('mailAccountId', inbox.accountId);
-  const keyword = document.querySelector('#message-search')?.value.trim() || '';
-  if (keyword) params.set('keyword', keyword);
-  if (document.querySelector('#message-code-only')?.checked) params.set('status', 'code');
-  if (append && inbox.cursor) params.set('cursor', inbox.cursor);
-  try {
-    const data = await api(`/api/admin/messages?${params}`);
-    renderInboxMessages(data.messages, append);
-    inbox.cursor = data.nextCursor || '';
-    inbox.messageHasMore = Boolean(data.nextCursor);
-    document.querySelector('#load-more-messages')?.classList.toggle('hidden', !inbox.messageHasMore);
-  } finally {
-    inbox.loading = false;
+  if (!append && inbox.selectedId) {
+    const selected = list.querySelector(`[data-inbox-message="${inbox.selectedId}"]`);
+    if (selected) selectInboxRow(list, selected);
+    else clearInboxDetail();
   }
 }
 
-async function loadInbox() {
-  await loadInboxMailboxes(true);
-  inbox.cursor = '';
-  await loadInboxMessages();
+async function loadInboxMessages(append = false) {
+  if (append && (!inbox.cursor || inbox.requests.messages)) return;
+  const list = document.querySelector('#inbox-message-list');
+  const more = document.querySelector('#load-more-messages');
+  const params = new URLSearchParams({ limit: '40' });
+  if (inbox.accountId) params.set('mailAccountId', inbox.accountId);
+  const keyword = document.querySelector('#message-search').value.trim();
+  if (keyword) params.set('keyword', keyword);
+  if (document.querySelector('#message-code-only').checked) params.set('status', 'code');
+  const key = params.toString();
+  if (key !== inbox.listKey) {
+    append = false;
+    inbox.listKey = key;
+    inbox.cursor = '';
+    inbox.paged = false;
+    inbox.firstPage = null;
+    clearInboxDetail();
+    list.innerHTML = empty('正在加载邮件');
+    list.parentElement.scrollTop = 0;
+    more.classList.add('hidden');
+  }
+  if (append) params.set('cursor', inbox.cursor);
+  try {
+    const data = await requestInbox('messages', `/api/admin/messages?${params}`);
+    if (!data) return;
+    const snapshot = append ? null : JSON.stringify(data);
+    if (!append && !inbox.paged && inbox.firstPage === snapshot) return;
+    renderInboxMessages(data.messages, append);
+    inbox.paged = append;
+    if (!append) inbox.firstPage = snapshot;
+    inbox.cursor = data.nextCursor || '';
+    more.classList.toggle('hidden', !inbox.cursor);
+  } catch (error) {
+    if (!inbox.firstPage) {
+      list.innerHTML = empty('邮件加载失败，请重新选择邮箱');
+      inbox.listKey = '';
+    }
+    throw error;
+  }
 }
 
-async function openInboxMessage(id) {
-  inbox.selectedId = id;
+function loadInbox() {
+  clearTimeout(inbox.searchTimer);
+  inbox.searchTimer = null;
+  return Promise.all([loadInboxMailboxes(), loadInboxMessages()]);
+}
+
+async function openInboxMessage(button) {
+  const id = button.dataset.inboxMessage;
+  const mobile = matchMedia('(max-width: 900px)').matches;
   const detail = document.querySelector('#inbox-message-detail');
-  detail.innerHTML = '<div class="empty">正在解密邮件正文</div>';
-  const data = await api(`/api/admin/messages/${id}`);
+  if (!mobile && id === inbox.selectedId && (inbox.requests.detail || detail.querySelector('.inbox-body'))) return;
+  inbox.selectedId = id;
+  selectInboxRow(button.parentElement, button);
+  detail.scrollTop = 0;
+  detail.innerHTML = empty('正在加载邮件正文');
+  if (mobile) openModal('邮件详情', detail.innerHTML);
+  const modalBody = mobile ? modalRoot.querySelector('.modal-body') : null;
+  let data;
+  try {
+    data = await requestInbox('detail', `/api/admin/messages/${id}`);
+    if (!data) return;
+  } catch (error) {
+    detail.innerHTML = empty(error.message);
+    if (modalBody) modalBody.innerHTML = detail.innerHTML;
+    return;
+  }
   const message = data.message;
-  detail.innerHTML = `<header class="inbox-detail-head"><div><span class="card-kicker">邮件详情</span><h2>${escapeHtml(message.subject || '无主题')}</h2></div><span class="badge">${escapeHtml(message.mailbox)}</span></header><dl class="inbox-detail-meta"><div><dt>发件人</dt><dd>${escapeHtml(senderDisplayName(message.sender))}</dd></div><div><dt>收件人</dt><dd>${escapeHtml(message.recipients || '未知')}</dd></div><div><dt>所在文件夹</dt><dd>${escapeHtml(formatFolders(message.folders))}</dd></div><div><dt>收到时间</dt><dd>${escapeHtml(formatDate(message.receivedAt))}</dd></div></dl><div class="inbox-body-label">邮件信息</div><pre class="inbox-body">${escapeHtml(message.body || '这封邮件没有可显示的邮件信息。')}</pre>`;
+  detail.innerHTML = `<header class="inbox-detail-head"><div><span class="card-kicker">邮件详情</span><h2>${escapeHtml(message.subject || '无主题')}</h2></div><span class="badge">${escapeHtml(message.mailbox)}</span></header><dl class="inbox-detail-meta"><div><dt>发件人</dt><dd>${escapeHtml(senderDisplayName(message.sender))}</dd></div><div><dt>收件人</dt><dd>${escapeHtml(message.recipients || '未知')}</dd></div><div><dt>所在文件夹</dt><dd>${escapeHtml(formatFolders(message.folders))}</dd></div><div><dt>收到时间</dt><dd>${escapeHtml(formatDate(message.receivedAt))}</dd></div></dl><div class="inbox-body-label">${message.truncated ? '邮件较大，仅显示已保存的部分' : '邮件信息'}</div><pre class="inbox-body">${escapeHtml(message.body || '这封邮件没有可显示的邮件信息。')}</pre>`;
+  if (modalBody) modalBody.innerHTML = detail.innerHTML;
 }
 
 async function loadState() {
@@ -569,6 +660,7 @@ async function loadState() {
   state.data.totpEntries = adminPagination.totp.rows;
   await loadAllAdminLists();
   render();
+  if (state.activeSection.startsWith('api-')) await loadIntegration(state.activeSection.slice(4));
   if (document.querySelector('#messages')?.classList.contains('active')) await loadInbox();
 }
 
@@ -642,7 +734,7 @@ async function pollImportJob(jobId) {
 }
 
 function showSecret(token) {
-  openModal('查询密钥已生成', `<p>密钥已使用主密钥加密保存。管理员以后可在邮箱列表中通过密码确认再次查看。</p><div id="generated-token" class="secret-box">${escapeHtml(token)}</div><div class="form-actions"><button id="copy-secret" class="btn btn-primary"><i data-lucide="copy" class="icon"></i><span>复制密钥</span></button></div>`);
+  openModal('查询密钥已生成', `<p>密钥已使用主密钥加密保存。登录后可在子邮箱列表点击「查看密钥」再次查看。</p><div id="generated-token" class="secret-box">${escapeHtml(token)}</div><div class="form-actions"><button id="copy-secret" class="btn btn-primary"><i data-lucide="copy" class="icon"></i><span>复制密钥</span></button></div>`);
   document.querySelector('#copy-secret').addEventListener('click', async () => {
     await navigator.clipboard.writeText(token);
     toastMessage('查询密钥已复制');
@@ -652,28 +744,54 @@ function showSecret(token) {
 
 function bindRowActions() {
   document.querySelectorAll('[data-account-edit]').forEach((button) => button.addEventListener('click', () => openAccountEditor(button.dataset.accountEdit)));
-  document.querySelectorAll('[data-account-secrets]').forEach((button) => button.addEventListener('click', () => openAccountSecrets(button.dataset.accountSecrets)));
+  document.querySelectorAll('[data-account-secrets]').forEach((button) => button.addEventListener('click', () =>
+    openSecretModal(`/api/admin/mail-account/${button.dataset.accountSecrets}/secrets`, renderAccountSecrets)));
   document.querySelectorAll('[data-account-sync]').forEach((button) => button.addEventListener('click', async () => {
     await api(`/api/admin/mail-account/${button.dataset.accountSync}/sync`, { method: 'POST' });
     await loadState(); toastMessage('已加入下一轮优先同步');
   }));
+  document.querySelectorAll('[data-backfill]').forEach(button => button.addEventListener('click', async () => {
+    const max = state.data.mailRetentionDays;
+    const value = prompt(`补收最近几天的邮件？请输入 1 至 ${max} 之间的整数。`, String(max));
+    if (value === null) return;
+    const days = Number(value);
+    if (!Number.isInteger(days) || days < 1 || days > max) return toastMessage('补收天数无效');
+    await api(`/api/admin/mail-account/${button.dataset.backfill}/sync`, { method: 'POST', body: JSON.stringify({ days }) });
+    await loadState();
+    toastMessage('已加入补收队列');
+  }));
   document.querySelectorAll('[data-account-toggle]').forEach((button) => button.addEventListener('click', async () => {
     await api(`/api/admin/mail-account/${button.dataset.accountToggle}/toggle`, { method: 'POST' }); await loadState();
   }));
-  document.querySelectorAll('[data-account-delete]').forEach((button) => button.addEventListener('click', async () => {
-    if (!confirm('删除母邮箱会同时删除其邮箱和验证码记录。确认继续？')) return;
-    await api(`/api/admin/mail-account/${button.dataset.accountDelete}`, { method: 'DELETE' }); await loadState();
-  }));
-  document.querySelectorAll('[data-alias-reset]').forEach((button) => button.addEventListener('click', async () => {
-    if (!confirm('旧查询密钥会立即失效，确认重置？')) return;
-    const data = await api(`/api/admin/aliases/${button.dataset.aliasReset}/regenerate`, { method: 'POST' }); await loadState(); showSecret(data.token);
-  }));
+  document.querySelectorAll('[data-more]').forEach(button => button.onclick = () => {
+    const { more, row: id } = button.dataset;
+    const row = adminPagination[more].rows.find(item => String(item.id) === id);
+    const alias = more === 'aliases';
+    const name = row.address || row.email;
+    openModal('更多操作', `<p>${escapeHtml(name)}</p><div class="form-actions">${alias ? '<button class="btn btn-secondary" data-reset>重置密钥</button>' : ''}<button class="btn btn-danger" data-delete>删除${alias ? '子' : '母'}邮箱</button></div>`);
+    const base = '/api/admin/' + (alias ? 'aliases' : 'mail-account') + '/' + id;
+    if (alias) modalRoot.querySelector('[data-reset]').onclick = async () => {
+      if (!confirm(`确认重置 ${name} 的密钥？旧密钥将立即失效。`)) return;
+      try {
+        const data = await api(base + '/regenerate', { method:'POST' });
+        await loadState();
+        showSecret(data.token);
+      } catch (error) { toastMessage(error.message); }
+    };
+    modalRoot.querySelector('[data-delete]').onclick = async () => {
+      if (!confirm(`确认删除 ${name}？${alias ? '旧密钥失效，历史邮件将解除绑定。' : '所有关联子邮箱和邮件将被删除。'}`)) return;
+      try {
+        await api(base, {method:'DELETE'});
+        closeModal();
+        await loadState();
+      } catch (error) { toastMessage(error.message); }
+    };
+  });
   document.querySelectorAll('[data-alias-edit]').forEach((button) => button.addEventListener('click', () => openAliasEditor(button.dataset.aliasEdit)));
-  document.querySelectorAll('[data-alias-secrets]').forEach((button) => button.addEventListener('click', () => {
-    const alias = adminPagination.aliases.rows.find((row) => String(row.id) === button.dataset.aliasSecrets);
-    openAliasSecrets(alias);
-  }));
-  document.querySelectorAll('[data-totp-secrets]').forEach((button) => button.addEventListener('click', () => openTotpSecrets(button.dataset.totpSecrets)));
+  document.querySelectorAll('[data-alias-secrets]').forEach((button) => button.addEventListener('click', () =>
+    openSecretModal(`/api/admin/aliases/${button.dataset.aliasSecrets}/secrets`, renderAliasSecrets)));
+  document.querySelectorAll('[data-totp-secrets]').forEach((button) => button.addEventListener('click', () =>
+    openSecretModal(`/api/admin/totp-entries/${button.dataset.totpSecrets}/secrets`, renderTotpSecrets)));
   document.querySelectorAll('[data-totp-edit]').forEach((button) => button.addEventListener('click', () => openTotpEditor(button.dataset.totpEdit)));
   document.querySelectorAll('[data-totp-delete]').forEach((button) => button.addEventListener('click', async () => {
     if (!confirm('确认永久删除这一条 2FA 密钥？')) return;
@@ -683,10 +801,6 @@ function bindRowActions() {
   }));
   document.querySelectorAll('[data-alias-toggle]').forEach((button) => button.addEventListener('click', async () => {
     await api(`/api/admin/aliases/${button.dataset.aliasToggle}/toggle`, { method: 'POST' }); await loadState();
-  }));
-  document.querySelectorAll('[data-alias-delete]').forEach((button) => button.addEventListener('click', async () => {
-    if (!confirm('删除后，该邮箱的验证码记录也会删除。确认继续？')) return;
-    await api(`/api/admin/aliases/${button.dataset.aliasDelete}`, { method: 'DELETE' }); await loadState();
   }));
   document.querySelectorAll('[data-session-revoke]').forEach((button) => button.addEventListener('click', async () => {
     await api(`/api/admin/sessions/${button.dataset.sessionRevoke}`, { method: 'DELETE' });
@@ -698,12 +812,28 @@ function openAccountEditor(id) {
   const account = adminPagination.accounts.rows.find((row) => String(row.id) === String(id));
   if (!account) return;
   const provider = inferMailProvider(account);
-  openModal('编辑母邮箱', `<form id="account-edit-form"><div class="form-grid"><div class="field"><label for="edit-account-provider">邮箱服务商</label><select id="edit-account-provider">${mailProviderOptions(provider)}</select></div><div class="field"><label for="edit-account-email">母邮箱地址</label><input id="edit-account-email" type="email" required value="${escapeHtml(account.email)}"></div><div class="field"><label id="edit-account-password-label" for="edit-account-password">授权密码</label><input id="edit-account-password" type="password" autocomplete="new-password" placeholder="留空表示不修改"></div><div class="field"><label for="edit-account-imap">IMAP 服务器</label><input id="edit-account-imap" readonly></div></div><p id="edit-account-help" class="muted compact-note"></p><p class="muted compact-note">保存前会实际测试登录。密码留空时继续使用当前加密凭据；切换服务商时请填写对应的新凭据。</p><p id="modal-error" class="message"></p><div class="form-actions"><button class="btn btn-secondary" type="button" data-cancel>取消</button><button class="btn btn-primary" type="submit"><i data-lucide="save" class="icon"></i><span>测试并保存</span></button></div></form>`);
+  openModal('编辑母邮箱', `<form id="account-edit-form"><div class="form-grid"><div class="field"><label for="edit-account-provider">邮箱服务商</label><select id="edit-account-provider" disabled>${mailProviderOptions(provider)}</select></div><div class="field"><label for="edit-account-email">母邮箱地址</label><input id="edit-account-email" readonly type="email" required value="${escapeHtml(account.email)}"></div><div class="field"><label id="edit-account-password-label" for="edit-account-password">授权密码</label><input id="edit-account-password" type="password" autocomplete="new-password" placeholder="留空表示不修改"></div><div class="field"><label for="edit-account-imap">IMAP 服务器</label><input id="edit-account-imap" readonly></div></div><p id="edit-account-help" class="muted compact-note"></p><p class="muted compact-note">保存前会实际测试登录。密码留空时继续使用当前加密凭据；更换邮箱或服务商请添加新母邮箱，原邮件与同步进度将保留。</p><p id="modal-error" class="message"></p><div class="form-actions"><button class="btn btn-secondary" type="button" data-cancel>取消</button><button class="btn btn-primary" type="submit"><i data-lucide="save" class="icon"></i><span>测试并保存</span></button></div></form>`);
   document.querySelector('[data-cancel]').addEventListener('click', closeModal);
-  document.querySelector('#edit-account-provider').addEventListener('change', (event) => {
-    updateMailProviderFields('edit-account', { keepPassword: event.currentTarget.value === provider });
-  });
   updateMailProviderFields('edit-account', { keepPassword: true });
+  if (account.pending_auth || account.oauth) {
+    modalRoot.querySelector('#edit-account-password').placeholder = '使用密码时请填写';
+    modalRoot.querySelector('#edit-account-help + p').textContent = '保存授权密码将切换为密码登录。已暂停的账户需要手动启用。';
+  }
+  if (account.oauth) {
+    const disconnect = document.createElement('button');
+    disconnect.type = 'button';
+    disconnect.className = 'btn btn-danger';
+    disconnect.textContent = '断开微软授权';
+    disconnect.onclick = async () => {
+      if (!confirm('确认清除本地 IMAP 授权并停用邮箱？如需撤销应用权限，请同时前往微软账户管理。')) return;
+      try {
+        await api('/api/admin/microsoft/'+id,{method:'DELETE'});
+        closeModal();
+        await loadState();
+      } catch (error) { toastMessage(error.message); }
+    };
+    modalRoot.querySelector('#edit-account-help').after(disconnect);
+  }
   document.querySelector('#account-edit-form').addEventListener('submit', async (event) => {
     event.preventDefault();
     const button = event.currentTarget.querySelector('[type="submit"]');
@@ -723,23 +853,18 @@ function openAccountEditor(id) {
   lucide.createIcons();
 }
 
-function openAccountSecrets(id) {
-  const account = adminPagination.accounts.rows.find((row) => String(row.id) === String(id));
-  if (!account) return;
-  openModal('查看邮箱凭据', `<p class="muted">请输入当前管理员登录密码，确认查看 ${escapeHtml(account.email)} 的 IMAP 授权密码。</p><form id="account-secrets-form"><div class="field"><label for="account-secrets-password">当前管理员密码</label><input id="account-secrets-password" type="password" autocomplete="current-password" required></div><p id="modal-error" class="message"></p><div class="form-actions"><button class="btn btn-secondary" type="button" data-cancel>取消</button><button class="btn btn-primary" type="submit"><i data-lucide="eye" class="icon"></i><span>确认查看</span></button></div></form>`);
-  document.querySelector('[data-cancel]').addEventListener('click', closeModal);
-  document.querySelector('#account-secrets-form').addEventListener('submit', async (event) => {
-    event.preventDefault();
-    const button = event.currentTarget.querySelector('[type="submit"]');
-    button.disabled = true;
-    try {
-      renderAccountSecrets(await api(`/api/admin/mail-account/${id}/secrets`, { method: 'POST', body: JSON.stringify({ password: document.querySelector('#account-secrets-password').value }) }));
-    } catch (error) {
-      document.querySelector('#modal-error').textContent = error.message;
-      button.disabled = false;
-    }
-  });
-  lucide.createIcons();
+async function openSecretModal(url, render) {
+  openModal('查看详情', '<p role="status" class="muted">正在加载…</p>');
+  const pending = modalRoot.querySelector('[role="status"]');
+  try {
+    const data = await api(url, { method: 'POST' });
+    // A late response must not reopen a closed dialog or replace a newer one.
+    if (pending.isConnected) render(data);
+  } catch (error) {
+    if (!pending.isConnected) return;
+    pending.className = 'message';
+    pending.textContent = error.message;
+  }
 }
 
 function renderAccountSecrets(data) {
@@ -753,7 +878,7 @@ function openAliasEditor(id) {
   const alias = adminPagination.aliases.rows.find((row) => String(row.id) === String(id));
   if (!alias) return;
   const options = state.data.accountOptions.map((row) => `<option value="${row.id}" ${String(row.id) === String(alias.mail_account_id) ? 'selected' : ''}>${escapeHtml(row.email)}</option>`).join('');
-  openModal('编辑子邮箱', `<form id="alias-edit-form"><div class="form-grid"><div class="field"><label for="edit-alias-account">所属母邮箱</label><select id="edit-alias-account">${options}</select></div><div class="field"><label for="edit-alias-address">子邮箱地址</label><input id="edit-alias-address" type="email" required value="${escapeHtml(alias.address)}"></div><div class="field"><label for="edit-alias-label">备注</label><input id="edit-alias-label" maxlength="80" value="${escapeHtml(alias.label || '')}"></div><div class="field"><label for="edit-alias-expiry">查询密钥有效期</label><select id="edit-alias-expiry"><option value="keep">保持当前设置</option><option value="never">改为长期有效</option><option value="days">从现在起重新计算</option></select></div><div id="edit-alias-days-field" class="field hidden"><label for="edit-alias-days">有效天数</label><input id="edit-alias-days" type="number" min="1" max="3650" value="30"></div></div><p class="muted compact-note">本操作不会修改或重置现有查询密钥。</p><p id="modal-error" class="message"></p><div class="form-actions"><button class="btn btn-secondary" type="button" data-cancel>取消</button><button class="btn btn-primary" type="submit"><i data-lucide="save" class="icon"></i><span>保存修改</span></button></div></form>`);
+  openModal('编辑子邮箱', `<form id="alias-edit-form"><div class="form-grid"><div class="field"><label for="edit-alias-account">所属母邮箱</label><select id="edit-alias-account">${options}</select></div><div class="field"><label for="edit-alias-address">子邮箱地址</label><input id="edit-alias-address" type="email" required value="${escapeHtml(alias.address)}"></div><div class="field"><label for="edit-alias-label">备注</label><input id="edit-alias-label" maxlength="80" value="${escapeHtml(alias.label || '')}"></div><div class="field"><label for="edit-alias-expiry">查询密钥有效期</label><select id="edit-alias-expiry"><option value="keep">保持当前设置</option><option value="never">改为长期有效</option><option value="days">从现在起重新计算</option></select></div><div id="edit-alias-days-field" class="field hidden"><label for="edit-alias-days">有效天数</label><input id="edit-alias-days" type="number" min="1" max="3650" value="30"></div></div><p class="muted compact-note">改地址或母邮箱将撤销旧密钥并隔离历史邮件。仅改备注或有效期会保留密钥。</p><p id="modal-error" class="message"></p><div class="form-actions"><button class="btn btn-secondary" type="button" data-cancel>取消</button><button class="btn btn-primary" type="submit"><i data-lucide="save" class="icon"></i><span>保存修改</span></button></div></form>`);
   document.querySelector('[data-cancel]').addEventListener('click', closeModal);
   document.querySelector('#edit-alias-expiry').addEventListener('change', (event) => {
     document.querySelector('#edit-alias-days-field').classList.toggle('hidden', event.target.value !== 'days');
@@ -761,9 +886,12 @@ function openAliasEditor(id) {
   document.querySelector('#alias-edit-form').addEventListener('submit', async (event) => {
     event.preventDefault();
     try {
+      const mailAccountId = document.querySelector('#edit-alias-account').value;
+      const address = document.querySelector('#edit-alias-address').value.trim().toLowerCase();
+      const confirmRebind = mailAccountId !== String(alias.mail_account_id) || address !== alias.address;
+      if (confirmRebind && !confirm(`更换绑定会隔离 ${alias.message_count} 封历史邮件并撤销旧查询密钥和原查询 API 授权。保存后请重新查看或导出密钥。继续吗？`)) return;
       await api(`/api/admin/aliases/${id}`, { method: 'PATCH', body: JSON.stringify({
-        mailAccountId: document.querySelector('#edit-alias-account').value,
-        address: document.querySelector('#edit-alias-address').value,
+        mailAccountId, address, confirmRebind,
         label: document.querySelector('#edit-alias-label').value,
         expiryMode: document.querySelector('#edit-alias-expiry').value,
         expiresDays: document.querySelector('#edit-alias-days').value
@@ -826,25 +954,6 @@ function secretSection(title, value, copyId, missingText) {
   return `<section class="secret-section"><h3>${escapeHtml(title)}</h3>${value ? `<div class="secret-row"><div class="secret-box">${escapeHtml(value)}</div><button id="${copyId}" class="btn btn-secondary btn-icon" type="button" title="复制${escapeHtml(title)}" aria-label="复制${escapeHtml(title)}"><i data-lucide="copy" class="icon"></i></button></div>` : `<p class="muted">${escapeHtml(missingText)}</p>`}</section>`;
 }
 
-function openAliasSecrets(alias) {
-  if (!alias) return;
-  openModal('查看查询密钥', `<p class="muted">敏感信息不会出现在常规后台数据中。请输入当前管理员登录密码确认查看 ${escapeHtml(alias.address)} 的查询密钥。</p><form id="alias-secrets-form"><div class="field"><label for="alias-secrets-password">当前管理员密码</label><input id="alias-secrets-password" type="password" autocomplete="current-password" required></div><p id="modal-error" class="message"></p><div class="form-actions"><button class="btn btn-secondary" type="button" data-cancel>取消</button><button class="btn btn-primary" type="submit"><i data-lucide="eye" class="icon"></i><span>确认查看</span></button></div></form>`);
-  document.querySelector('[data-cancel]').addEventListener('click', closeModal);
-  document.querySelector('#alias-secrets-form').addEventListener('submit', async (event) => {
-    event.preventDefault();
-    const button = event.currentTarget.querySelector('[type="submit"]');
-    button.disabled = true;
-    try {
-      const data = await api(`/api/admin/aliases/${alias.id}/secrets`, { method: 'POST', body: JSON.stringify({ password: document.querySelector('#alias-secrets-password').value }) });
-      renderAliasSecrets(data);
-    } catch (error) {
-      document.querySelector('#modal-error').textContent = error.message;
-      button.disabled = false;
-    }
-  });
-  lucide.createIcons();
-}
-
 function renderAliasSecrets(data) {
   const tokenMissing = data.queryTokenRecoverable ? '查询密钥为空。' : '这是升级前创建的旧查询密钥，数据库仅保存不可逆摘要。请重置密钥后再查看。';
   openModal('查询密钥', `<p class="muted">${escapeHtml(data.address)}。关闭窗口后，页面不会继续保留这些明文。</p>${secretSection('查询密钥', data.queryToken, 'copy-query-token', tokenMissing)}`);
@@ -853,23 +962,6 @@ function renderAliasSecrets(data) {
     if (button) button.addEventListener('click', async () => { await navigator.clipboard.writeText(value); toastMessage(message); });
   };
   bindCopy('#copy-query-token', data.queryToken, '查询密钥已复制');
-  lucide.createIcons();
-}
-
-function openTotpSecrets(id) {
-  openModal('查看 2FA 密钥', `<p class="muted">请输入当前管理员登录密码，确认查看这条独立 2FA 的原始密钥和动态验证码。</p><form id="totp-secrets-form"><div class="field"><label for="totp-secrets-password">当前管理员密码</label><input id="totp-secrets-password" type="password" autocomplete="current-password" required></div><p id="modal-error" class="message"></p><div class="form-actions"><button class="btn btn-secondary" type="button" data-cancel>取消</button><button class="btn btn-primary" type="submit"><i data-lucide="eye" class="icon"></i><span>确认查看</span></button></div></form>`);
-  document.querySelector('[data-cancel]').addEventListener('click', closeModal);
-  document.querySelector('#totp-secrets-form').addEventListener('submit', async (event) => {
-    event.preventDefault();
-    const button = event.currentTarget.querySelector('[type="submit"]');
-    button.disabled = true;
-    try {
-      renderTotpSecrets(await api(`/api/admin/totp-entries/${id}/secrets`, { method: 'POST', body: JSON.stringify({ password: document.querySelector('#totp-secrets-password').value }) }));
-    } catch (error) {
-      document.querySelector('#modal-error').textContent = error.message;
-      button.disabled = false;
-    }
-  });
   lucide.createIcons();
 }
 
@@ -898,6 +990,8 @@ function activateAdminSection(name, options = {}) {
   document.querySelector('#admin-search-results')?.classList.add('hidden');
   setSidebarOpen(false);
   if (!options.keepScroll) window.scrollTo({ top: 0, behavior: 'smooth' });
+  if (name === 'logs' || name === 'system') loadOperations(name).catch(error => toastMessage(error.message));
+  if (name.startsWith('api-')) loadIntegration(name.slice(4),0,options.errors).catch(error => toastMessage(error.message));
   if (name === 'messages' && !options.skipLoad) loadInbox().catch((error) => toastMessage(error.message));
 }
 
@@ -937,7 +1031,10 @@ function runOverviewAction(action) {
     document.querySelector('#message-code-only').checked = false;
     document.querySelector('#message-search').value = '';
   }
-  if (action === 'mailboxes') document.querySelector('#account-search').value = '';
+  if (action === 'mailboxes') {
+    document.querySelector('#account-search').value = '';
+    document.querySelector('#account-status-filter').value = '';
+  }
   if (action === 'totp-entries') {
     document.querySelector('#totp-search').value = '';
     adminPagination.totp.page = 1;
@@ -987,23 +1084,36 @@ document.querySelector('#sidebar-toggle')?.addEventListener('click', () => setSi
 document.querySelector('#sidebar-overlay')?.addEventListener('click', () => setSidebarOpen(false));
 
 document.querySelector('#refresh').addEventListener('click', loadState);
-document.querySelector('#topbar-refresh')?.addEventListener('click', loadState);
+document.querySelector('#topbar-refresh')?.addEventListener('click', () => {
+  const name = state.activeSection;
+  (['logs','system'].includes(name) ? loadOperations(name) : loadState()).catch(error => toastMessage(error.message));
+});
+document.querySelector('#reconcile-button').onclick = openReconciliation;
+document.querySelector('#review-mail').onclick = () => inspectHistory().catch(error => toastMessage(error.message));
 document.querySelector('#refresh-inbox')?.addEventListener('click', () => loadInbox().catch((error) => toastMessage(error.message)));
 document.querySelector('#load-more-messages')?.addEventListener('click', () => loadInboxMessages(true).catch((error) => toastMessage(error.message)));
-document.querySelector('#load-more-mailboxes')?.addEventListener('click', async () => {
-  inbox.accountPage += 1;
-  await loadInboxMailboxes();
+document.querySelector('#load-more-mailboxes').addEventListener('click', () => loadInboxMailboxes(true).catch(error => toastMessage(error.message)));
+document.querySelector('#message-code-only').addEventListener('change', () => loadInboxMessages().catch(error => toastMessage(error.message)));
+
+document.querySelector('.inbox-mailboxes').addEventListener('click', event => {
+  const button = event.target.closest('[data-inbox-account]');
+  if (!button) return;
+  const id = button.dataset.inboxAccount;
+  if (id === inbox.accountId && inbox.listKey) return;
+  inbox.accountId = id;
+  selectInboxRow(event.currentTarget, button);
+  loadInboxMessages().catch(error => toastMessage(error.message));
 });
-document.querySelector('#message-code-only')?.addEventListener('change', () => {
-  inbox.cursor = '';
-  loadInboxMessages().catch((error) => toastMessage(error.message));
+document.querySelector('#inbox-message-list').addEventListener('click', event => {
+  const button = event.target.closest('[data-inbox-message]');
+  if (button) openInboxMessage(button).catch(error => toastMessage(error.message));
 });
-['account-search', 'alias-search', 'alias-account-filter', 'alias-status-filter', 'totp-search'].forEach((id) => {
+['account-search', 'account-status-filter', 'alias-search', 'alias-account-filter', 'alias-status-filter', 'totp-search'].forEach((id) => {
   const element = document.querySelector(`#${id}`);
   const eventName = element?.tagName === 'SELECT' ? 'change' : 'input';
   element?.addEventListener(eventName, () => {
     clearTimeout(state.listSearchTimer);
-    const listKey = id === 'account-search' ? 'accounts' : id === 'totp-search' ? 'totp' : 'aliases';
+    const listKey = id.startsWith('account-') ? 'accounts' : id === 'totp-search' ? 'totp' : 'aliases';
     adminPagination[listKey].page = 1;
     const run = () => loadAdminList(listKey).catch((error) => toastMessage(error.message));
     if (eventName === 'input') state.listSearchTimer = setTimeout(run, 250); else run();
@@ -1028,16 +1138,19 @@ document.addEventListener('keydown', (event) => {
 });
 document.querySelector('#message-search')?.addEventListener('input', () => {
   clearTimeout(inbox.searchTimer);
-  inbox.searchTimer = setTimeout(() => loadInbox().catch(() => {}), 250);
+  inbox.searchTimer = setTimeout(() => loadInbox().catch(error => toastMessage(error.message)), 250);
 });
 
 async function exportAliases(mode, button) {
+  button.closest('details').open = false;
   button.disabled = true;
   try {
     const data = await api(`/api/admin/aliases/export?mode=${mode}`);
     if (!data.aliases.length) {
       return toastMessage(data.skipped ? '没有可导出的密钥，请先重置旧密钥' : mode === 'new' ? '没有尚未导出的新增邮箱' : '没有可导出的邮箱密钥');
     }
+    if ((data.disabled || data.expired || data.skipped) &&
+        !confirm(`此次导出范围内有 ${data.disabled} 个停用项、${data.expired} 个过期项，另有 ${data.skipped} 个密钥无法恢复将跳过。继续下载吗？`)) return;
     const suffix = mode === 'new' ? 'new' : 'all';
     downloadText(`icloud-hq-aliases-${suffix}-${new Date().toISOString().slice(0, 10)}.txt`, formatAliasSecrets(data.aliases));
     if (mode === 'new') {
@@ -1169,15 +1282,16 @@ document.querySelector('#password-form').addEventListener('submit', async (event
 
 document.querySelector('#logout').addEventListener('click', async () => { await api('/api/admin/logout', { method: 'POST' }); location.replace('/admin/login'); });
 
-document.querySelectorAll('.mailbox-filter[data-inbox-account]').forEach((button) => button.addEventListener('click', () => {
-  document.querySelectorAll('.mailbox-filter').forEach((item) => item.classList.toggle('active', item === button));
-  inbox.accountId = button.dataset.inboxAccount || '';
-  inbox.cursor = '';
-  loadInboxMessages().catch((error) => toastMessage(error.message));
-}));
-
 lucide.createIcons();
+inbox.emptyDetail = document.querySelector('#inbox-message-detail .inbox-detail-empty').cloneNode(true);
 loadState().catch((error) => toastMessage(error.message));
 setInterval(() => {
-  if (!document.hidden && !modalRoot.children.length) loadState().catch(() => {});
+  if (document.hidden || modalRoot.children.length || document.querySelector('.bulk-controls:not([hidden])')) return;
+  if (state.activeSection === 'messages') {
+    if (inbox.searchTimer || inbox.requests.messages || inbox.requests.accounts) return;
+    if (inbox.accountPage === 1) loadInboxMailboxes().catch(() => {});
+    if (!inbox.paged) loadInboxMessages().catch(() => {});
+  } else if (!state.activeSection.startsWith('api-') && !['logs','system'].includes(state.activeSection)) {
+    loadState().catch(() => {});
+  }
 }, 15000);

@@ -2,14 +2,18 @@
 
 const crypto = require('node:crypto');
 const { ImapFlow } = require('imapflow');
+const { compareFolder, processReconciliation } = require('./reconciliation');
+const { accessFor } = require('./microsoft');
+const { mailProviders } = require('./mailboxes');
+const { syncSources } = require('./sources');
 const { simpleParser } = require('mailparser');
-const { pool, initDatabase, decrypt, encrypt, cleanExpired, updateRuntimeStatus } = require('./lib');
-const { extractBodyText, extractCode, findAlias } = require('./extract');
+const { pool, initDatabase, decrypt, encrypt, cleanExpired, updateRuntimeStatus, transaction, audit } = require('./lib');
+const { extractBodyText, extractCode, recipientAddresses, findAlias } = require('./extract');
 
-const pollSeconds = Math.max(5, Number(process.env.IMAP_POLL_SECONDS || 15));
+const { settings, checkRelease } = require('./operations');
 const codeTtlMinutes = Math.max(1, Math.min(60, Number(process.env.CODE_TTL_MINUTES || 10)));
 const maxMessageBytes = Math.max(64 * 1024, Number(process.env.MAX_MESSAGE_BYTES || 1024 * 1024));
-const mailRetentionDays = Math.max(1, Math.min(30, Number(process.env.MAIL_RETENTION_DAYS || 7)));
+let mailRetentionDays = Math.max(1, Math.min(30, Number(process.env.MAIL_RETENTION_DAYS || 7)));
 const maxBodyChars = Math.max(1000, Math.min(500000, Number(process.env.MAX_BODY_CHARS || 200000)));
 const globalConcurrency = Math.max(1, Math.min(10, Number(process.env.MAIL_WORKER_CONCURRENCY || 5)));
 const providerConcurrency = Object.freeze({
@@ -25,10 +29,6 @@ function sleep(ms) {
 
 function senderText(parsed) {
   return parsed.from?.text || parsed.sender?.text || '';
-}
-
-function recipientText(parsed) {
-  return [parsed.to?.text, parsed.cc?.text].filter(Boolean).join(', ');
 }
 
 function headerText(source) {
@@ -54,7 +54,6 @@ async function runScheduled(items, handler) {
   const running = new Set();
 
   const startAvailable = () => {
-    let started = false;
     for (let index = 0; index < queue.length && running.size < globalConcurrency;) {
       const item = queue[index];
       const provider = item.provider || 'icloud';
@@ -71,9 +70,7 @@ async function runScheduled(items, handler) {
         activeByProvider.set(provider, Math.max(0, (activeByProvider.get(provider) || 1) - 1));
       });
       running.add(task);
-      started = true;
     }
-    return started;
   };
 
   while (queue.length || running.size) {
@@ -91,88 +88,83 @@ function mergeMailboxPaths(tableName) {
 }
 
 async function processMessage(account, folder, message, aliases, uidValidity) {
-  if (!message.source) return;
+  if (!message.source?.length) throw new Error('邮件内容未返回，将重试');
   const parsed = await simpleParser(message.source, {
     skipHtmlToText: true,
     skipTextToHtml: true,
     maxHtmlLengthToParse: 200000
   });
-  const headers = headerText(message.source);
-  const alias = findAlias(headers, aliases);
+  const addresses = recipientAddresses(headerText(message.source));
+  const candidate = findAlias(addresses, aliases);
   const messageKey = String(parsed.messageId || `source:${crypto.createHash('sha256').update(message.source).digest('hex')}`);
-  const receivedAt = parsed.date instanceof Date ? parsed.date : new Date();
+  const receivedAt = message.internalDate || parsed.date || new Date();
+  const alias = candidate?.bound_since && receivedAt < candidate.bound_since ? null : candidate;
   const sender = senderText(parsed).slice(0, 500);
-  const recipients = recipientText(parsed).slice(0, 2000);
+  const recipients = [...addresses].join(', ').slice(0, 2000);
   const subject = String(parsed.subject || '').slice(0, 500);
-  const bodyText = extractBodyText(parsed.text, parsed.html).slice(0, maxBodyChars);
-  const extracted = extractCode(subject, bodyText, '');
+  const text = extractBodyText(parsed.text, parsed.html);
+  const truncated = message.size > message.source.length || text.length > maxBodyChars;
+  const bodyText = text.slice(0, maxBodyChars);
   const expiresAt = new Date(receivedAt.getTime() + codeTtlMinutes * 60 * 1000);
   const mailExpiresAt = new Date(receivedAt.getTime() + mailRetentionDays * 24 * 60 * 60 * 1000);
 
-  const storedMessage = await pool.query(
-    `INSERT INTO mail_messages(
-       mail_account_id, alias_id, uid, uid_validity, message_id, mailbox_paths, sender,
-       recipients_encrypted, subject, body_preview, body_text_encrypted,
-       code_encrypted, code_masked, confidence, code_expires_at, received_at, mail_expires_at
-     ) VALUES ($1, $2, $3, $4, $5, ARRAY[$6]::TEXT[], $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
-     ON CONFLICT (mail_account_id, message_id) WHERE message_id <> '' DO UPDATE SET
-       alias_id = COALESCE(EXCLUDED.alias_id, mail_messages.alias_id),
-       mailbox_paths = ${mergeMailboxPaths('mail_messages')},
-       sender = EXCLUDED.sender, recipients_encrypted = EXCLUDED.recipients_encrypted,
-       subject = EXCLUDED.subject, body_preview = EXCLUDED.body_preview,
-       body_text_encrypted = EXCLUDED.body_text_encrypted,
-       code_encrypted = EXCLUDED.code_encrypted, code_masked = EXCLUDED.code_masked,
-       confidence = EXCLUDED.confidence, code_expires_at = EXCLUDED.code_expires_at,
-       received_at = EXCLUDED.received_at,
-       mail_expires_at = EXCLUDED.mail_expires_at, synced_at = NOW()
-     RETURNING id`,
-    [
-      account.id, alias?.id || null, Number(message.uid), uidValidity, messageKey,
-      folder.path, sender, recipients ? encrypt(recipients) : null, subject, bodyText.slice(0, 320),
-      bodyText ? encrypt(bodyText) : null, extracted ? encrypt(extracted.code) : null,
-      extracted ? `${'*'.repeat(Math.max(0, extracted.code.length - 2))}${extracted.code.slice(-2)}` : null,
-      extracted?.confidence || 0, extracted ? expiresAt : null, receivedAt, mailExpiresAt
-    ]
-  );
-  await pool.query(
-    `INSERT INTO mail_message_locations(mail_message_id, mail_folder_id, uid, uid_validity)
-     VALUES ($1, $2, $3, $4)
-     ON CONFLICT (mail_folder_id, uid_validity, uid) DO UPDATE SET
-       mail_message_id = EXCLUDED.mail_message_id, updated_at = NOW()`,
-    [storedMessage.rows[0].id, folder.id, Number(message.uid), uidValidity]
-  );
+  if (mailExpiresAt <= new Date()) return;
+  const extracted = expiresAt > new Date() ? extractCode(subject, bodyText, '') : null;
 
-  if (!alias) {
-    await pool.query(
-      `INSERT INTO unmatched_messages(mail_account_id, message_key, sender, subject, mailbox_paths, recipient_headers, received_at)
-       VALUES ($1, $2, $3, $4, ARRAY[$5]::TEXT[], $6, $7)
+  return transaction(async db => {
+    if (alias) {
+      const live = await db.query(
+        `SELECT id FROM aliases WHERE id=$1 AND mail_account_id=$2 AND address=$3 AND enabled
+         AND (bound_since IS NULL OR bound_since <= $4) FOR SHARE`, [alias.id, account.id, alias.address, receivedAt]);
+      if (!live.rowCount) throw new Error('收件地址已变更，将重新同步');
+    }
+    const storedMessage = await db.query(
+      `INSERT INTO mail_messages(
+         mail_account_id, alias_id, uid, uid_validity, message_id, mailbox_paths, sender,
+         recipients_encrypted, subject, body_preview, body_text_encrypted,
+         code_encrypted, code_masked, confidence, code_expires_at, received_at, mail_expires_at, truncated
+       ) VALUES ($1, $2, $3, $4, $5, ARRAY[$6]::TEXT[], $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
+       ON CONFLICT (mail_account_id, message_id) WHERE message_id <> '' DO UPDATE SET
+         alias_id = CASE WHEN mail_messages.assignment_locked THEN mail_messages.alias_id
+           WHEN mail_messages.alias_id IS DISTINCT FROM EXCLUDED.alias_id THEN NULL
+           ELSE EXCLUDED.alias_id END,
+         mailbox_paths = ${mergeMailboxPaths('mail_messages')},
+         synced_at = NOW()
+       RETURNING id, alias_id, assignment_locked, (xmax=0) AS inserted`,
+      [
+        account.id, alias?.id || null, Number(message.uid), uidValidity, messageKey,
+        folder.path, sender, recipients ? encrypt(recipients) : null, subject, bodyText.slice(0, 320),
+        bodyText ? encrypt(bodyText) : null, extracted ? encrypt(extracted.code) : null,
+        extracted ? `${'*'.repeat(Math.max(0, extracted.code.length - 2))}${extracted.code.slice(-2)}` : null,
+        extracted?.confidence || 0, extracted ? expiresAt : null, receivedAt, mailExpiresAt, truncated
+      ]
+    );
+    await db.query(
+      `INSERT INTO mail_message_locations(mail_message_id, mail_folder_id, uid, uid_validity)
+       VALUES ($1, $2, $3, $4)
+       ON CONFLICT (mail_folder_id, uid_validity, uid) DO UPDATE SET
+         mail_message_id = EXCLUDED.mail_message_id, updated_at = NOW()`,
+      [storedMessage.rows[0].id, folder.id, Number(message.uid), uidValidity]
+    );
+
+    const stored = storedMessage.rows[0];
+    if (stored.inserted && account.reconciliation) {
+      await db.query('INSERT INTO reconciliation_items(batch_id,message_id,alias_id) VALUES($1,$2,$3)',
+        [account.reconciliation.id,stored.id,stored.alias_id]);
+    }
+    if (stored.alias_id || stored.assignment_locked) {
+      await db.query('DELETE FROM unmatched_messages WHERE mail_account_id = $1 AND message_key = $2', [account.id, messageKey]);
+      return stored;
+    }
+    await db.query(
+      `INSERT INTO unmatched_messages(mail_account_id, message_key, sender, subject, mailbox_paths, received_at)
+       VALUES ($1, $2, $3, $4, ARRAY[$5]::TEXT[], $6)
        ON CONFLICT (mail_account_id, message_key) DO UPDATE SET
          mailbox_paths = ${mergeMailboxPaths('unmatched_messages')}`,
-      [account.id, messageKey, sender, subject, folder.path, headers.slice(0, 10000), receivedAt]
+      [account.id, messageKey, sender, subject, folder.path, receivedAt]
     );
-    return;
-  }
-
-  await pool.query(
-    `INSERT INTO verification_messages(
-       mail_account_id, alias_id, message_key, sender, subject, code_encrypted,
-       code_masked, confidence, body_text_encrypted, mailbox_paths, received_at, expires_at, mail_expires_at
-     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, ARRAY[$10]::TEXT[], $11, $12, $13)
-     ON CONFLICT (mail_account_id, message_key) DO UPDATE SET
-       alias_id = EXCLUDED.alias_id, sender = EXCLUDED.sender, subject = EXCLUDED.subject,
-       code_encrypted = EXCLUDED.code_encrypted, code_masked = EXCLUDED.code_masked,
-       confidence = EXCLUDED.confidence, body_text_encrypted = EXCLUDED.body_text_encrypted,
-       mailbox_paths = ${mergeMailboxPaths('verification_messages')},
-       received_at = EXCLUDED.received_at, expires_at = EXCLUDED.expires_at,
-       mail_expires_at = EXCLUDED.mail_expires_at`,
-    [
-      account.id, alias.id, messageKey, sender, subject,
-      extracted ? encrypt(extracted.code) : null,
-      extracted ? `${'*'.repeat(Math.max(0, extracted.code.length - 2))}${extracted.code.slice(-2)}` : null,
-      extracted?.confidence || 0, bodyText ? encrypt(bodyText) : null, folder.path,
-      receivedAt, expiresAt, mailExpiresAt
-    ]
-  );
+    return stored;
+  });
 }
 
 function hasMailboxFlag(folder, flag) {
@@ -204,6 +196,10 @@ async function syncFolder(client, account, listedFolder, aliases) {
   const lock = await client.getMailboxLock(folder.path);
   try {
     const uidValidity = String(client.mailbox.uidValidity || '');
+    if (!uidValidity) throw new Error('文件夹缺少 UIDVALIDITY');
+    if (account.reconciliation) {
+      return await compareFolder(client,account,folder,uidValidity,aliases,processMessage,maxMessageBytes);
+    }
     if (folder.uid_validity && folder.uid_validity !== uidValidity) {
       folder.last_uid = 0;
       folder.history_synced_at = null;
@@ -216,29 +212,28 @@ async function syncFolder(client, account, listedFolder, aliases) {
       await pool.query('UPDATE mail_folders SET uid_validity = $1, updated_at = NOW() WHERE id = $2', [uidValidity, folder.id]);
     }
 
-    const uidNext = Number(client.mailbox.uidNext || 1);
-    const firstUid = folder.last_uid > 0 ? Number(folder.last_uid) + 1 : uidNext;
+    const uidNext = Number(client.mailbox.uidNext);
+    if (!Number.isSafeInteger(uidNext) || uidNext < 1) throw new Error('邮件夹未提供有效的 UID 进度');
+    // A synced empty folder has last_uid=0. Its next message starts at UID 1.
+    const firstUid = folder.history_synced_at ? Number(folder.last_uid) + 1 : uidNext;
     let highestUid = Number(folder.last_uid || 0);
-    if (firstUid < uidNext) {
-      for await (const message of client.fetch(`${firstUid}:*`, {
-        uid: true,
+    const ranges = [];
+    if (firstUid < uidNext) ranges.push(`${firstUid}:${uidNext - 1}`);
+    if (!folder.history_synced_at || account.backfill_days) {
+      const days = !folder.history_synced_at ? mailRetentionDays : account.backfill_days;
+      const since = new Date(Date.now() - days * 86400000);
+      const recentUids = await client.search({ since }, { uid: true });
+      if (!Array.isArray(recentUids)) throw new Error('邮件夹搜索失败，将重试');
+      const history = recentUids.filter(uid => uid < firstUid);
+      for (let i = 0; i < history.length; i += 100) ranges.push(history.slice(i, i + 100));
+    }
+    for (const range of ranges) {
+      for await (const message of client.fetch(range, {
+        uid: true, size: true, internalDate: true,
         source: { start: 0, maxLength: maxMessageBytes }
       }, { uid: true })) {
         await processMessage(account, folder, message, aliases, uidValidity);
-        highestUid = Math.max(highestUid, Number(message.uid || 0));
-      }
-    }
-    if (!folder.history_synced_at) {
-      const since = new Date(Date.now() - mailRetentionDays * 24 * 60 * 60 * 1000);
-      const recentUids = await client.search({ since }, { uid: true });
-      if (recentUids.length) {
-        for await (const message of client.fetch(recentUids, {
-          uid: true,
-          source: { start: 0, maxLength: maxMessageBytes }
-        }, { uid: true })) {
-          await processMessage(account, folder, message, aliases, uidValidity);
-          highestUid = Math.max(highestUid, Number(message.uid || 0));
-        }
+        highestUid = Math.max(highestUid, Number(message.uid));
       }
     }
     highestUid = Math.max(highestUid, uidNext - 1);
@@ -254,57 +249,68 @@ async function syncFolder(client, account, listedFolder, aliases) {
 }
 
 async function syncAccount(account) {
-  const client = new ImapFlow({
-    host: account.host,
-    port: account.port,
-    secure: account.secure,
-    auth: { user: account.email, pass: decrypt(account.app_password_encrypted) },
-    logger: false,
-    connectionTimeout: 15000,
-    greetingTimeout: 15000,
-    socketTimeout: 60000
-  });
-  await pool.query(
-    `UPDATE mail_accounts SET sync_locked_at = NOW(), sync_status = 'connecting',
-     status = 'connecting', updated_at = NOW() WHERE id = $1`,
-    [account.id]
-  );
+  let client;
   try {
+    if (!account.reconciliation) await pool.query(
+      `UPDATE mail_accounts SET last_checked_at=NOW(), sync_locked_at=NOW(), sync_status='connecting',
+       status='connecting', updated_at=NOW() WHERE id=$1`,[account.id]);
+    const auth = account.oauth_refresh
+      ? {user:account.email, accessToken:await accessFor(account,'imap')}
+      : {user:account.email, pass:decrypt(account.app_password_encrypted)};
+    client = new ImapFlow({
+      host: account.host,
+      port: account.port,
+      secure: account.secure,
+      auth,
+      logger: false,
+      connectionTimeout: 15000,
+      greetingTimeout: 15000,
+      socketTimeout: 60000
+    });
     await client.connect();
     const folders = selectableFolders(await client.list());
-    await pool.query('UPDATE mail_folders SET selectable = FALSE, updated_at = NOW() WHERE mail_account_id = $1', [account.id]);
-    await pool.query("UPDATE mail_accounts SET sync_status = 'syncing', status = 'syncing' WHERE id = $1", [account.id]);
+    if (!folders.length) throw new Error('未找到可读取的邮件夹');
+    if (!account.reconciliation) await pool.query('UPDATE mail_folders SET selectable = FALSE, updated_at = NOW() WHERE mail_account_id = $1', [account.id]);
+    if (!account.reconciliation) await pool.query("UPDATE mail_accounts SET sync_status = 'syncing', status = 'syncing' WHERE id = $1", [account.id]);
     const aliasResult = await pool.query(
-      'SELECT id, address FROM aliases WHERE mail_account_id = $1 AND enabled = TRUE',
+      'SELECT id, address, enabled, bound_since FROM aliases WHERE mail_account_id = $1',
       [account.id]
     );
+    const errors = [];
     for (const folder of folders) {
-      await syncFolder(client, account, folder, aliasResult.rows);
+      try { await syncFolder(client, account, folder, aliasResult.rows); }
+      catch (error) { if (account.reconciliation) throw error; errors.push(`${folder.path}: ${error.message}`); }
     }
+    if (account.reconciliation) return;
+    if (errors.length) throw new Error(errors.join(' / '));
     await pool.query(
       `UPDATE mail_accounts SET body_sync_completed_at = COALESCE(body_sync_completed_at, NOW()),
-       first_sync_completed = TRUE WHERE id = $1`,
-      [account.id]
-    );
-    await pool.query(
-      `UPDATE mail_accounts SET status = 'connected', verification_status = 'verified',
+       first_sync_completed = TRUE, status = 'connected', verification_status = 'verified',
        sync_status = 'completed', failure_count = 0, last_error = NULL,
-       last_synced_at = NOW(), next_retry_at = NULL, sync_requested_at = NULL,
+       last_synced_at = NOW(), next_retry_at = NULL,
+       backfill_days = CASE WHEN date_trunc('milliseconds', sync_requested_at) IS NOT DISTINCT FROM $2::timestamptz THEN NULL ELSE backfill_days END,
+       sync_requested_at = CASE WHEN date_trunc('milliseconds', sync_requested_at) IS NOT DISTINCT FROM $2::timestamptz THEN NULL ELSE sync_requested_at END,
        sync_locked_at = NULL, updated_at = NOW() WHERE id = $1`,
-      [account.id]
+      [account.id, account.sync_requested_at]
     );
+    if (account.sync_requested_at || account.failure_count || !account.first_sync_completed) {
+      await audit({ actor:'worker', action:'mail_sync_completed', target:String(account.id),
+        detail: '已处理文件夹 ' + folders.length }).catch(console.error);
+    }
   } catch (error) {
+    if (account.reconciliation) throw error;
     const classified = classifyError(error);
     await pool.query(
       `UPDATE mail_accounts SET status = 'error', verification_status = $1,
        sync_status = $1, failure_count = failure_count + 1, last_error = $2,
-       next_retry_at = NOW() + INTERVAL '5 minutes', sync_locked_at = NULL,
+       next_retry_at = CASE WHEN date_trunc('milliseconds', sync_requested_at) IS NOT DISTINCT FROM $4::timestamptz THEN NOW() + INTERVAL '5 minutes' END, sync_locked_at = NULL,
        updated_at = NOW() WHERE id = $3`,
-      [classified.status, classified.reason, account.id]
+      [classified.status, classified.reason, account.id, account.sync_requested_at]
     ).catch(console.error);
+    await audit({ actor:'worker', action:'mail_sync_failed', target:String(account.id), detail:classified.status }).catch(console.error);
     throw error;
   } finally {
-    if (client.usable) await client.logout().catch(() => {});
+    if (client?.usable) await client.logout().catch(() => {});
   }
 }
 
@@ -337,42 +343,33 @@ async function refreshImportJob(jobId) {
   );
 }
 
-async function processImportItem(item) {
-  const config = {
-    icloud: { host: 'imap.mail.me.com', port: 993, secure: true },
-    gmail: { host: 'imap.gmail.com', port: 993, secure: true },
-    outlook: { host: 'outlook.office365.com', port: 993, secure: true }
-  }[item.provider];
-  let createdAccountId = null;
+async function processImportItem(item, synchronize) {
+  const config = mailProviders[item.provider];
   try {
-    const accountResult = await pool.query(
-      `INSERT INTO mail_accounts(
-         email, provider, app_password_encrypted, host, port, secure,
-         status, verification_status, sync_status
-       ) VALUES ($1, $2, $3, $4, $5, $6, 'pending', 'validating', 'pending')
-       ON CONFLICT (email) DO NOTHING
-       RETURNING *`,
-      [item.email, item.provider, item.app_password_encrypted, config.host, config.port, config.secure]
-    );
-    if (!accountResult.rowCount) {
-      const duplicate = await pool.query('SELECT id FROM mail_accounts WHERE email = $1', [item.email]);
-      await pool.query(
-        `UPDATE mail_import_items SET status = 'duplicate', failure_reason = '邮箱已存在',
-         mail_account_id = $1, app_password_encrypted = NULL,
-         next_retry_at = NULL, completed_at = NOW() WHERE id = $2`,
-        [duplicate.rows[0]?.id || null, item.id]
-      );
-      return;
-    }
-    const account = accountResult.rows[0];
-    createdAccountId = account.id;
-    await pool.query(
-      `UPDATE mail_import_items SET status = 'syncing', mail_account_id = $1,
-       failure_reason = NULL WHERE id = $2`,
-      [account.id, item.id]
-    );
+    const account = await transaction(async db => {
+      const result = item.mail_account_id
+        ? await db.query('SELECT * FROM mail_accounts WHERE id = $1 AND email = $2 FOR UPDATE', [item.mail_account_id, item.email])
+        : await db.query(
+          `INSERT INTO mail_accounts(email, provider, app_password_encrypted, host, port, secure,
+             status, verification_status, sync_status)
+           VALUES ($1, $2, $3, $4, $5, $6, 'pending', 'validating', 'pending')
+           ON CONFLICT (email) DO NOTHING RETURNING *`,
+          [item.email, item.provider, item.app_password_encrypted, config.host, config.port, config.secure]);
+      if (!result.rowCount) {
+        await db.query(
+          `UPDATE mail_import_items SET status = 'duplicate', failure_reason = '邮箱已存在或已变更',
+           app_password_encrypted = NULL, next_retry_at = NULL, completed_at = NOW() WHERE id = $1`, [item.id]);
+        return null;
+      }
+      await db.query(
+        `UPDATE mail_import_items SET status = 'syncing', mail_account_id = $1,
+         failure_reason = NULL WHERE id = $2`, [result.rows[0].id, item.id]);
+      return result.rows[0];
+    });
+    if (!account) return;
+    if (!account.enabled) throw new Error('邮箱已停用');
     await refreshImportJob(item.job_id);
-    await syncAccount(account);
+    await synchronize(account);
     await pool.query(
       `UPDATE mail_import_items SET status = 'completed', failure_reason = NULL,
        app_password_encrypted = NULL, next_retry_at = NULL, completed_at = NOW() WHERE id = $1`,
@@ -382,12 +379,8 @@ async function processImportItem(item) {
     const classified = classifyError(error);
     const retryIndex = Math.min(item.attempt_count - 1, retryMinutes.length - 1);
     const shouldRetry = item.attempt_count <= retryMinutes.length;
-    if (createdAccountId) {
-      await pool.query('DELETE FROM mail_accounts WHERE id = $1 AND first_sync_completed = FALSE', [createdAccountId]).catch(() => {});
-    }
     await pool.query(
       `UPDATE mail_import_items SET status = $1, failure_reason = $2,
-       mail_account_id = NULL,
        next_retry_at = CASE WHEN $3::boolean THEN NOW() + ($4::text || ' minutes')::interval ELSE NULL END,
        completed_at = CASE WHEN $3::boolean THEN NULL ELSE NOW() END WHERE id = $5`,
       [shouldRetry ? 'retry_wait' : classified.status, classified.reason, shouldRetry, String(retryMinutes[retryIndex]), item.id]
@@ -397,7 +390,7 @@ async function processImportItem(item) {
   }
 }
 
-async function processImportQueue() {
+async function processImportQueue(synchronize = syncAccount) {
   const claimed = await pool.query(
     `UPDATE mail_import_items SET status = 'validating', attempt_count = attempt_count + 1
      WHERE id IN (
@@ -410,13 +403,15 @@ async function processImportQueue() {
   if (!claimed.rowCount) return;
   const jobIds = [...new Set(claimed.rows.map((row) => row.job_id))];
   await Promise.all(jobIds.map(refreshImportJob));
-  await runScheduled(claimed.rows, processImportItem);
+  await runScheduled(claimed.rows, item => processImportItem(item, synchronize));
 }
 
-async function processAccountQueue() {
+async function processAccountQueue(pollSeconds) {
   const result = await pool.query(
     `SELECT * FROM mail_accounts
-     WHERE enabled = TRUE
+     WHERE enabled = TRUE AND NOT pending_auth
+       AND NOT EXISTS (SELECT 1 FROM mail_import_items i WHERE i.mail_account_id = mail_accounts.id
+         AND i.status IN ('waiting', 'retry_wait', 'validating', 'syncing'))
        AND (next_retry_at IS NULL OR next_retry_at <= NOW())
        AND (sync_locked_at IS NULL OR sync_locked_at < NOW() - INTERVAL '10 minutes')
        AND (sync_requested_at IS NOT NULL OR last_synced_at IS NULL
@@ -434,21 +429,49 @@ async function processAccountQueue() {
   });
 }
 
-async function cycle() {
+async function cycle(pollSeconds) {
   await updateRuntimeStatus('worker', 'running');
+  await processReconciliation(syncAccount);
   await processImportQueue();
-  await processAccountQueue();
+  await Promise.all([processAccountQueue(pollSeconds), syncSources(processMessage, maxMessageBytes, mailRetentionDays).catch(console.error)]);
   await updateRuntimeStatus('worker', 'idle');
+}
+
+async function recoverImports() {
+  // Called only after acquiring the exclusive worker lock.
+  await pool.query('UPDATE mail_accounts SET sync_locked_at = NULL WHERE sync_locked_at IS NOT NULL');
+  await pool.query(`UPDATE mail_import_items SET status = 'waiting', next_retry_at = NULL,
+    attempt_count = GREATEST(attempt_count - 1, 0) WHERE status IN ('validating', 'syncing')`);
+  const pending = await pool.query('SELECT id FROM mail_import_jobs WHERE completed_at IS NULL');
+  for (const job of pending.rows) await refreshImportJob(job.id);
 }
 
 async function start() {
   await initDatabase();
+  const leader = await pool.connect();
+  leader.on('error', () => process.exit(1));
+  const lock = await leader.query('SELECT pg_try_advisory_lock(74209123) AS held');
+  if (!lock.rows[0].held) throw new Error('已有收信进程运行');
   await updateRuntimeStatus('worker', 'starting');
-  console.log(`Mail worker started; polling every ${pollSeconds} seconds with concurrency ${globalConcurrency}`);
+  await recoverImports();
+  await pool.query("UPDATE mail_reconciliation SET status='failed',updated_at=NOW() WHERE status IN ('scanning','applying')");
+  setInterval(() => pool.query("UPDATE runtime_status SET heartbeat_at = NOW() WHERE service = 'worker'")
+    .catch(console.error), 30000).unref();
+  console.log(`Mail worker started with concurrency ${globalConcurrency}`);
   let cleanupCounter = 0;
   while (true) {
     const startedAt = Date.now();
-    await cycle().catch(console.error);
+    const config = await settings();
+    const pollSeconds = config.poll;
+    mailRetentionDays = config.retention;
+    if (process.env.CHECK_RELEASES === '1' && (!config.checked_at || Date.now() - config.checked_at > 86400000)) {
+      checkRelease().catch(console.error);
+    }
+    try { await cycle(pollSeconds); }
+    catch (error) {
+      console.error(error.message);
+      await updateRuntimeStatus('worker', 'error', '同步队列运行失败');
+    }
     cleanupCounter += 1;
     if (cleanupCounter >= Math.ceil(3600 / pollSeconds)) {
       await cleanExpired().catch(console.error);
@@ -459,8 +482,8 @@ async function start() {
   }
 }
 
-start().catch((error) => {
+module.exports = { syncFolder, processMessage, recoverImports, processImportQueue };
+if (require.main === module) start().catch((error) => {
   console.error(error);
-  updateRuntimeStatus('worker', 'error', error.message).catch(console.error);
   process.exit(1);
 });

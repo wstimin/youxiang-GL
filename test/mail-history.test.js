@@ -71,7 +71,7 @@ test('single-token query lists scoped mail and protects full body lookup', () =>
   assert.doesNotMatch(bodyRoute, /rateLimit\(|failureGuard\(/);
   assert.doesNotMatch(bodyRoute, /token_encrypted/);
   const batchRoute = server.slice(server.indexOf("app.post('/api/query/batch'"), server.indexOf("app.post('/api/query/batch-inbox'"));
-  assert.match(batchRoute, /SELECT id, sender, subject, mailbox_paths, code_encrypted, received_at, expires_at, mail_expires_at/);
+  assert.match(batchRoute, /SELECT id, sender, subject, mailbox_paths, code_encrypted, received_at, code_expires_at AS expires_at\s+FROM mail_messages/);
 });
 
 test('public mail UI renders plain text bodies and seven-day history', () => {
@@ -82,9 +82,9 @@ test('public mail UI renders plain text bodies and seven-day history', () => {
   assert.match(html, /id="mail-list-pane"/);
   assert.match(html, /id="mail-detail"/);
   assert.match(script, /cursor: reset \? null : state\.cursor/);
-  assert.match(script, /limit: state\.filter === 'code' \? 1 : 40/);
+  assert.match(script, /limit: state\.filter === 'code' \? 1 : undefined/);
   assert.match(script, /request\('\/api\/query\/message'/);
-  assert.match(script, /querySelector\('\.public-detail-body'\)\.textContent = detail\.body/);
+  assert.match(script, /querySelector\('\.public-detail-body'\)\.textContent = .*detail\.truncated.*detail\.body/);
   assert.doesNotMatch(script, /<dt>收件人<\/dt>|detail\.recipients/);
   assert.match(server, /extractBodyText,[^\n]*publicSenderText/);
   assert.match(server, /sender: publicSenderText\(message\.sender\)/);
@@ -92,8 +92,10 @@ test('public mail UI renders plain text bodies and seven-day history', () => {
   assert.match(script, /mailboxAddress/);
   assert.match(script, /scheduleMailRefresh/);
   assert.doesNotMatch(script, /data\.mode === 'code'|mailState\.mode|function renderCodeMessage/);
-  assert.match(script, /function renderCodeItem\(message, address/);
-  assert.match(script, /data-copy-mail-code/);
+  assert.match(script, /function renderSingleCodeResult\(message, mailbox/);
+  assert.match(script, /copy-single-code/);
+  assert.match(script, /data-open-original/);
+  assert.match(script, /state.expiresAt<=Date.now\(\)/);
   assert.match(script, /renderSingleCodeResult\(messages\[0\] \|\| null, data\.mailbox\)/);
   assert.match(script, /const filter = inboxWorkspace\.dataset\.primaryPanel === 'code' \? 'code' : 'all'/);
   assert.match(script, /mailForm\.querySelector\(`\[data-mail-filter="\$\{filter\}"\]`\)/);
@@ -101,11 +103,11 @@ test('public mail UI renders plain text bodies and seven-day history', () => {
   assert.match(script, /const mailStates = \{/);
   assert.match(script, /code: createMailState\('code'\)/);
   assert.match(script, /all: createMailState\('all'\)/);
-  const singleSwitchHandlers = script.slice(
-    script.lastIndexOf("document.querySelectorAll('[data-public-view]')"),
-    script.indexOf('setMailResultsVisible(false)')
-  );
-  assert.doesNotMatch(singleSwitchHandlers, /loadMessages\(/);
+  const switchHandler = script.slice(script.indexOf('function selectAccessMail'), script.indexOf('function reportMailError'));
+  assert.doesNotMatch(switchHandler, /\.focus\(/);
+  assert.match(switchHandler, /previous\.resultsVisible && previous\.token/);
+  assert.match(switchHandler, /if \(reuse\)/);
+  assert.match(script, /function clearSingleMailbox\(\)[\s\S]*?mailStates\[filter\]=createMailState/);
   assert.doesNotMatch(script, /messages\.map\(mailState\.filter === 'code' \? renderCodeItem : renderMessageItem\)/);
   assert.doesNotMatch(script, /detail\.body[^\n]*innerHTML/);
   assert.match(script, /邮件内容/);

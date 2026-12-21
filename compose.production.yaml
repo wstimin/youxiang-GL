@@ -24,7 +24,7 @@ services:
 
   web:
     image: ${APP_IMAGE:-ghcr.io/wstimin/youxiang-gl:latest}
-    pull_policy: always
+    pull_policy: missing
     restart: unless-stopped
     depends_on:
       db:
@@ -44,7 +44,7 @@ services:
 
   worker:
     image: ${APP_IMAGE:-ghcr.io/wstimin/youxiang-gl:latest}
-    pull_policy: always
+    pull_policy: missing
     restart: unless-stopped
     command: ["node", "src/worker.js"]
     depends_on:

@@ -72,9 +72,27 @@ install_docker() {
 download_runtime_files() {
   mkdir -p "$INSTALL_DIR"
   mkdir -p "${INSTALL_DIR}/backups"
-  curl -fsSL "${RAW_BASE}/${COMPOSE_FILE}" -o "${INSTALL_DIR}/${COMPOSE_FILE}"
-  curl -fsSL "${RAW_BASE}/Caddyfile" -o "${INSTALL_DIR}/Caddyfile"
-  curl -fsSL "${RAW_BASE}/scripts/backup.sh" -o "${INSTALL_DIR}/backup.sh"
+  if [ -f "${INSTALL_DIR}/.env" ]; then
+    mkdir -p "${INSTALL_DIR}/recovery-config"
+    chmod 700 "${INSTALL_DIR}/recovery-config"
+    config_dir="$(mktemp -d "${INSTALL_DIR}/recovery-config/config-$(date -u +%Y%m%dT%H%M%SZ)-XXXXXXXX")"
+    for file in .env "$COMPOSE_FILE" Caddyfile backup.sh; do
+      if [ -f "${INSTALL_DIR}/$file" ]; then cp "${INSTALL_DIR}/$file" "$config_dir/"; fi
+    done
+    chmod 600 "$config_dir/.env"
+  fi
+  staging="$(mktemp -d "${INSTALL_DIR}/.runtime.XXXXXXXX")"
+  curl -fsSL "${RAW_BASE}/${COMPOSE_FILE}" -o "$staging/$COMPOSE_FILE"
+  curl -fsSL "${RAW_BASE}/Caddyfile" -o "$staging/Caddyfile"
+  curl -fsSL "${RAW_BASE}/scripts/backup.sh" -o "$staging/backup.sh"
+  sh -n "$staging/backup.sh"
+  for file in "$COMPOSE_FILE" Caddyfile backup.sh; do
+    test -s "$staging/$file"
+  done
+  for file in "$COMPOSE_FILE" Caddyfile backup.sh; do
+    mv "$staging/$file" "${INSTALL_DIR}/$file"
+  done
+  rmdir "$staging"
   chmod 700 "${INSTALL_DIR}/backup.sh"
 }
 
@@ -124,6 +142,7 @@ MAIL_RETENTION_DAYS=7
 MAIL_PAGE_SIZE=20
 IMAP_POLL_SECONDS=15
 PUBLIC_MAIL_REFRESH_SECONDS=60
+CHECK_RELEASES=1
 MAX_MESSAGE_BYTES=1048576
 MAX_BODY_CHARS=200000
 QUERY_LIMIT_PER_10_MINUTES=30
@@ -147,34 +166,51 @@ deploy() {
   current_image="$(sed -n 's/^APP_IMAGE=//p' .env)"
   [ -n "$current_image" ] || current_image="ghcr.io/${IMAGE_REPOSITORY}:latest"
 
-  if docker compose -f "$COMPOSE_FILE" ps --status running db 2>/dev/null | grep -q db; then
+  if [ -n "${config_dir:-}" ] || [ -n "$(docker compose -f "$COMPOSE_FILE" ps -aq db)" ]; then
     say "Creating a pre-update database backup..."
-    docker compose -f "$COMPOSE_FILE" run --rm backup sh /usr/local/bin/backup.sh once
+    docker compose -f "$COMPOSE_FILE" run --rm backup sh /usr/local/bin/backup.sh once || fail "Backup failed. Deployment stopped before pulling images."
   fi
+  rollback_ready=no
+  running="$(docker compose -f "$COMPOSE_FILE" ps -q web)"
+  if [ -n "$running" ]; then current_image="$(docker inspect --format '{{.Image}}' "$running")"; fi
   if docker image inspect "$current_image" >/dev/null 2>&1; then
     docker tag "$current_image" "$rollback_image"
+    rollback_ready=yes
+    if [ -n "${config_dir:-}" ]; then
+      docker image inspect --format '{{.Id}}' "$current_image" > "$config_dir/image-id"
+    fi
   fi
 
   say "Pulling the latest application image..."
   if ! docker compose -f "$COMPOSE_FILE" pull; then
     fail "Unable to pull the container image. Confirm that the GHCR package is public and the GitHub Actions build has completed."
   fi
-  docker compose -f "$COMPOSE_FILE" up -d --remove-orphans
-  say "Waiting for the web service health check..."
-  attempts=0
-  while [ "$attempts" -lt 24 ]; do
-    health="$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$(docker compose -f "$COMPOSE_FILE" ps -q web)" 2>/dev/null || true)"
-    [ "$health" = "healthy" ] && break
-    attempts=$((attempts + 1))
-    sleep 5
-  done
-  if [ "${health:-}" != "healthy" ]; then
-    say "The new release did not become healthy. Restoring the previous image..."
-    if docker image inspect "$rollback_image" >/dev/null 2>&1; then
+  ready=no
+  if docker compose -f "$COMPOSE_FILE" up -d --remove-orphans; then
+    say "Waiting for the web service health check, database and mail worker..."
+    attempts=0
+    while [ "$attempts" -lt 24 ]; do
+      worker="$(docker compose -f "$COMPOSE_FILE" ps -q worker)"
+      started="$(docker inspect --format '{{.State.StartedAt}}' "$worker" 2>/dev/null || true)"
+      if [ -n "$started" ] && docker compose -f "$COMPOSE_FILE" exec -T web node -e '
+        fetch("http://127.0.0.1:3000/health", {signal: AbortSignal.timeout(4000)})
+          .then(r => r.json()).then(s => {
+            const fresh = Date.parse(s.heartbeat) >= Date.parse(process.argv[1]);
+            if (!s.ok || s.database !== "ok" || !fresh || !["running", "idle"].includes(s.worker)) process.exit(1);
+          }).catch(() => process.exit(1))' "$started"; then
+        ready=yes
+        break
+      fi
+      attempts=$((attempts + 1))
+      sleep 5
+    done
+  fi
+  if [ "$ready" != yes ]; then
+    if [ "$rollback_ready" = yes ] && [ "${ROLLBACK_COMPATIBLE:-no}" = yes ]; then
       APP_IMAGE="$rollback_image" docker compose -f "$COMPOSE_FILE" up -d --force-recreate --pull never web worker
-      fail "Update failed and the previous application image was restored. Check Docker logs before retrying."
+      fail "Health check failed. Restored previous image. Verify mail sync and database health."
     fi
-    fail "Update failed and no previous image was available for rollback."
+    fail "Deployment failed. Verify database compatibility before restoring the previous image and configuration."
   fi
   docker compose -f "$COMPOSE_FILE" ps
 }

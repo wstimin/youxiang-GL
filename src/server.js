@@ -11,7 +11,7 @@ const { extractBodyText, publicSenderName, publicSenderText } = require('./extra
 const {
   pool, initDatabase, randomToken, digest, encrypt, decrypt, hashPassword,
   verifyPassword, normalizeEmail, validEmail, extractClientIp,
-  audit, cleanExpired
+  audit, cleanExpired, transaction
 } = require('./lib');
 
 const app = express();
@@ -22,15 +22,12 @@ const mailPageSize = Math.max(1, Math.min(50, Number(process.env.MAIL_PAGE_SIZE 
 const loginFailureLimit = Number(process.env.LOGIN_FAILURE_LIMIT_PER_15_MINUTES || 5);
 const workerFreshSeconds = Math.max(90, Number(process.env.IMAP_POLL_SECONDS || 15) * 4);
 const mailRetentionDays = Math.max(1, Math.min(30, Number(process.env.MAIL_RETENTION_DAYS || 7)));
-const publicRefreshSeconds = Math.max(30, Math.min(300, Number(process.env.PUBLIC_MAIL_REFRESH_SECONDS || 60)));
+const { searchBody } = require('./search');
+const { registerOperations, settings, isNewer, build } = require('./operations');
 const adminAllowedIps = new Set(String(process.env.ADMIN_ALLOWED_IPS || '')
   .split(',').map((item) => item.trim()).filter(Boolean));
 const rateBuckets = new Map();
-const mailProviders = Object.freeze({
-  icloud: { host: 'imap.mail.me.com', port: 993, secure: true },
-  gmail: { host: 'imap.gmail.com', port: 993, secure: true },
-  outlook: { host: 'outlook.office365.com', port: 993, secure: true }
-});
+const { mailProviders, createAlias } = require('./mailboxes');
 
 if (process.env.TRUST_PROXY === '1') app.set('trust proxy', 1);
 app.disable('x-powered-by');
@@ -64,13 +61,13 @@ function noStore(res) {
 
 function mailAccountConfig(body, current = null) {
   const provider = String(body.provider || current?.provider || 'icloud').trim().toLowerCase();
-  if (!mailProviders[provider]) throw new Error('UNSUPPORTED_MAIL_PROVIDER');
+  if (!Object.hasOwn(mailProviders, provider)) throw new Error('UNSUPPORTED_MAIL_PROVIDER');
   return { provider, ...mailProviders[provider] };
 }
 
 function inferProvider(email, supplied = '') {
   const requested = String(supplied || '').trim().toLowerCase();
-  if (mailProviders[requested]) return requested;
+  if (Object.hasOwn(mailProviders, requested)) return requested;
   const domain = normalizeEmail(email).split('@')[1] || '';
   if (['icloud.com', 'me.com', 'mac.com'].includes(domain)) return 'icloud';
   if (['gmail.com', 'googlemail.com'].includes(domain)) return 'gmail';
@@ -140,6 +137,7 @@ function adminMailMessageResponse(row) {
     sender: row.sender,
     recipients: decrypt(row.recipients_encrypted) || '',
     subject: row.subject,
+    truncated: row.truncated,
     body: extractBodyText(decrypt(row.body_text_encrypted), ''),
     receivedAt: row.received_at
   };
@@ -188,7 +186,7 @@ async function findPublicAlias(token) {
   const result = await pool.query(
     `SELECT a.id, a.address, a.token_expires_at,
             ma.enabled AS account_enabled, ma.status AS account_status,
-            ma.last_synced_at
+            ma.last_synced_at, ma.last_checked_at
      FROM aliases a
      JOIN mail_accounts ma ON ma.id = a.mail_account_id
      WHERE a.token_digest = $1 AND a.enabled = TRUE
@@ -217,28 +215,11 @@ function publicMailboxResponse(alias, stats, runtime) {
     address: alias.address,
     state,
     lastSyncedAt: alias.last_synced_at,
+    lastCheckedAt: alias.last_checked_at,
     lastMessageAt: stats.latest_received_at,
     totalMessages: stats.total_count,
-    retentionDays: mailRetentionDays,
-    refreshAfterSeconds: publicRefreshSeconds
-  };
-}
-
-function mailMessageResponse(message, includeBody = false) {
-  const codeActive = message.code_encrypted && new Date(message.expires_at).getTime() > Date.now();
-  return {
-    id: message.id,
-    folders: Array.isArray(message.mailbox_paths) ? message.mailbox_paths : [],
-    sender: message.sender,
-    subject: message.subject,
-    body: includeBody ? extractBodyText(decrypt(message.body_text_encrypted), '') : null,
-    bodyPreview: extractBodyText(message.body_preview, ''),
-    code: codeActive ? decrypt(message.code_encrypted) : null,
-    codeMasked: codeActive ? message.code_masked : null,
-    confidence: message.confidence,
-    receivedAt: message.received_at,
-    expiresAt: message.expires_at,
-    mailExpiresAt: message.mail_expires_at
+    retentionDays: runtime?.retention || mailRetentionDays,
+    refreshAfterSeconds: runtime?.refresh || Math.max(30, Math.min(300, Number(process.env.PUBLIC_MAIL_REFRESH_SECONDS || 60)))
   };
 }
 
@@ -270,7 +251,7 @@ function parsePublicCursor(value) {
   try {
     const decoded = JSON.parse(Buffer.from(String(value), 'base64url').toString('utf8'));
     const id = Number(decoded.id);
-    if (!decoded.receivedAt || !Number.isSafeInteger(id) || id < 1) throw new Error('invalid cursor');
+    if (typeof decoded.receivedAt !== 'string' || !Number.isFinite(Date.parse(decoded.receivedAt)) || !Number.isSafeInteger(id) || id < 1) throw new Error('invalid cursor');
     return { receivedAt: decoded.receivedAt, id };
   } catch (_error) {
     return null;
@@ -278,7 +259,7 @@ function parsePublicCursor(value) {
 }
 
 function makePublicCursor(row) {
-  return row ? Buffer.from(JSON.stringify({ receivedAt: row.received_at, id: row.id })).toString('base64url') : null;
+  return row ? Buffer.from(JSON.stringify({ receivedAt: row.cursor_time || row.received_at, id: row.id })).toString('base64url') : null;
 }
 
 function totpEntryResponse(entry, secret) {
@@ -322,7 +303,7 @@ async function sessionAuth(req, res, next) {
     const result = await pool.query(
       `SELECT s.csrf_token, s.expires_at, u.id, u.email, u.role, u.totp_secret_encrypted
        FROM sessions s JOIN users u ON u.id = s.user_id
-       WHERE s.id_hash = $1 AND s.expires_at > NOW()`,
+       WHERE s.id_hash = $1 AND s.expires_at > NOW() AND u.role = 'admin'`,
       [digest(sessionToken)]
     );
     if (!result.rowCount) return res.status(401).json({ error: '登录已失效' });
@@ -358,6 +339,7 @@ function csrf(req, res, next) {
 
 function adminApi(handler) {
   return [adminNetwork, sessionAuth, csrf, async (req, res, next) => {
+    noStore(res);
     try { await handler(req, res); } catch (error) { next(error); }
   }];
 }
@@ -391,10 +373,10 @@ async function ensureAdmin() {
   console.log(`Initial administrator created: ${email}`);
 }
 
-async function testImap({ email, password, host = 'imap.mail.me.com', port: imapPort = 993, secure = true }) {
+async function testImap({ email, password, accessToken, host = 'imap.mail.me.com', port: imapPort = 993, secure = true }) {
   const client = new ImapFlow({
     host, port: Number(imapPort), secure: Boolean(secure),
-    auth: { user: email, pass: password },
+    auth: accessToken ? { user:email, accessToken } : { user: email, pass: password },
     logger: false,
     connectionTimeout: 15000,
     greetingTimeout: 15000,
@@ -416,7 +398,7 @@ app.get('/health', async (_req, res) => {
     const worker = await pool.query("SELECT status, heartbeat_at FROM runtime_status WHERE service = 'worker'");
     const heartbeat = worker.rows[0]?.heartbeat_at;
     const workerHealthy = heartbeat && Date.now() - new Date(heartbeat).getTime() < workerFreshSeconds * 1000;
-    res.json({ ok: true, database: 'ok', worker: workerHealthy ? worker.rows[0].status : 'stale' });
+    res.json({ ok: true, database: 'ok', heartbeat, worker: workerHealthy ? worker.rows[0].status : 'stale' });
   } catch (_error) {
     res.status(503).json({ ok: false, database: 'error', worker: 'unknown' });
   }
@@ -448,13 +430,18 @@ app.post('/api/query', async (req, res, next) => {
       await audit({ actor: 'public', action: 'query_failed', ip, detail: 'unknown token' });
       return res.status(401).json({ error: '查询密钥无效或已失效' });
     }
-    const limit = Math.max(1, Math.min(50, Number.parseInt(req.body.limit, 10) || 40));
+    const limit = Math.max(1, Math.min(50, Number.parseInt(req.body.limit, 10) || mailPageSize));
     const keyword = String(req.body.keyword || '').trim().slice(0, 120);
     const codeOnly = String(req.body.status || '') === 'code';
     const cursor = parsePublicCursor(req.body.cursor);
     if (!cursor) return res.status(400).json({ error: '邮件游标无效' });
-    const [messageResult, statsResult, runtimeResult] = await Promise.all([pool.query(
-      `SELECT id, sender, subject, body_preview, received_at,
+    const retention = req.body.fullText ? (await settings()).retention : mailRetentionDays;
+    const days = Number(req.body.searchDays || retention);
+    if (!Number.isInteger(days) || days < 1) return res.status(400).json({error:'搜索时间范围无效'});
+    const full = req.body.fullText === true && !codeOnly && keyword;
+    const [messageResult, statsResult, runtimeResult] = await Promise.all([
+      full ? searchBody({id:alias.id, token_digest:digest(token)}, keyword, cursor, limit, Math.min(days, retention)) : pool.query(
+      `SELECT id, sender, subject, body_preview, received_at, received_at::text AS cursor_time,
               code_encrypted, code_masked, confidence, code_expires_at
        FROM mail_messages
        WHERE alias_id = $1 AND mail_expires_at > NOW()
@@ -471,7 +458,7 @@ app.post('/api/query', async (req, res, next) => {
        WHERE alias_id = $1 AND mail_expires_at > NOW()`,
       [alias.id]
     ), pool.query(
-      `SELECT status,
+      `SELECT status, (SELECT retention_days FROM system_settings) AS retention, (SELECT refresh_seconds FROM system_settings) AS refresh,
               heartbeat_at > NOW() - ($1::text || ' seconds')::interval AS fresh
        FROM runtime_status
        WHERE service = 'worker'`,
@@ -483,7 +470,7 @@ app.post('/api/query', async (req, res, next) => {
     return res.json({
       mailbox: publicMailboxResponse(alias, statsResult.rows[0], runtimeResult.rows[0]),
       messages,
-      nextCursor: hasMore ? makePublicCursor(messageResult.rows[limit - 1]) : null
+      nextCursor: makePublicCursor(hasMore ? messageResult.rows[limit - 1] : messageResult.scannedThrough)
     });
   } catch (error) { next(error); }
 });
@@ -500,7 +487,7 @@ app.post('/api/query/message', async (req, res, next) => {
     const alias = await findPublicAlias(token);
     if (!alias) return res.status(401).json({ error: '查询密钥无效或已失效' });
     const result = await pool.query(
-      `SELECT id, sender, subject, body_text_encrypted,
+      `SELECT id, sender, subject, body_text_encrypted, truncated,
               body_preview, received_at
        FROM mail_messages
        WHERE id = $1 AND alias_id = $2 AND mail_expires_at > NOW()`,
@@ -510,6 +497,7 @@ app.post('/api/query/message', async (req, res, next) => {
     await audit({ actor: `alias:${alias.id}`, action: 'query_message_success', target: String(messageId), ip });
     const row = result.rows[0];
     const message = publicMailMessageResponse(row);
+    message.truncated = row.truncated;
     message.body = extractBodyText(decrypt(row.body_text_encrypted), '');
     return res.json({ message });
   } catch (error) { next(error); }
@@ -526,23 +514,24 @@ app.post('/api/query/batch', async (req, res, next) => {
       return res.status(400).json({ error: '每次最多查询 50 个密钥' });
     }
 
+    const keyword = String(req.body.keyword || '').trim().slice(0, 120);
     const tokens = req.body.tokens.map(normalizePublicToken);
     const tokenDigests = tokens.map((token) => token ? digest(token) : null);
     const searchableDigests = [...new Set(tokenDigests.filter(Boolean))];
     const matched = searchableDigests.length ? await pool.query(
        `SELECT a.id, a.address, a.token_digest,
-         v.id AS message_id, v.sender, v.subject, v.mailbox_paths, v.code_encrypted, v.received_at, v.expires_at,
-         v.mail_expires_at
+         v.id AS message_id, v.sender, v.subject, v.mailbox_paths, v.code_encrypted, v.received_at, v.expires_at
        FROM aliases a
        LEFT JOIN LATERAL (
-         SELECT id, sender, subject, mailbox_paths, code_encrypted, received_at, expires_at, mail_expires_at
-         FROM verification_messages
-         WHERE alias_id = a.id AND mail_expires_at > NOW() AND expires_at > NOW() AND code_encrypted IS NOT NULL
-         ORDER BY received_at DESC LIMIT 1
+         SELECT id, sender, subject, mailbox_paths, code_encrypted, received_at, code_expires_at AS expires_at
+         FROM mail_messages
+         WHERE alias_id = a.id AND mail_expires_at > NOW() AND code_expires_at > NOW() AND code_encrypted IS NOT NULL
+           AND ($2 = '' OR sender ILIKE '%' || $2 || '%' OR subject ILIKE '%' || $2 || '%' OR body_preview ILIKE '%' || $2 || '%')
+         ORDER BY received_at DESC, id DESC LIMIT 1
        ) v ON TRUE
        WHERE a.token_digest = ANY($1::text[]) AND a.enabled = TRUE
          AND (a.token_expires_at IS NULL OR a.token_expires_at > NOW())`,
-      [searchableDigests]
+      [searchableDigests, keyword]
     ) : { rows: [] };
     const aliasesByDigest = new Map(matched.rows.map((row) => [row.token_digest, row]));
     const results = tokens.map((_token, index) => {
@@ -600,7 +589,7 @@ app.post('/api/query/batch-inbox', async (req, res, next) => {
     const matched = searchableDigests.length ? await pool.query(
       `SELECT a.id, a.address, a.token_digest,
               ma.enabled AS account_enabled, ma.status AS account_status,
-              ma.last_synced_at
+              ma.last_synced_at, ma.last_checked_at
        FROM aliases a
        JOIN mail_accounts ma ON ma.id = a.mail_account_id
        WHERE a.token_digest = ANY($1::text[]) AND a.enabled = TRUE
@@ -611,7 +600,7 @@ app.post('/api/query/batch-inbox', async (req, res, next) => {
     const aliases = [...new Map(matched.rows.map((row) => [row.id, row])).values()];
     const aliasIds = aliases.map((alias) => alias.id);
     const runtimeResult = await pool.query(
-      `SELECT status,
+      `SELECT status, (SELECT retention_days FROM system_settings) AS retention, (SELECT refresh_seconds FROM system_settings) AS refresh,
               heartbeat_at > NOW() - ($1::text || ' seconds')::interval AS fresh
        FROM runtime_status
        WHERE service = 'worker'`,
@@ -624,7 +613,7 @@ app.post('/api/query/batch-inbox', async (req, res, next) => {
     if (aliasIds.length) {
       const [messagesResult, statsResult] = await Promise.all([
         pool.query(
-          `SELECT id, alias_id, sender, subject, body_preview, received_at
+          `SELECT id, alias_id, sender, subject, body_preview, received_at, received_at::text AS cursor_time
            FROM (
              SELECT id, alias_id, sender, subject, body_preview, received_at,
                     ROW_NUMBER() OVER (PARTITION BY alias_id ORDER BY received_at DESC, id DESC) AS row_number
@@ -784,14 +773,13 @@ app.post('/api/admin/login/totp', adminNetwork, async (req, res, next) => {
 });
 
 app.get('/api/admin/state', ...adminApi(async (req, res) => {
-  noStore(res);
   const currentSessionHash = digest(req.sessionToken);
-  const [accountOptions, recent, metrics, runtime, sessions] = await Promise.all([
+  const [accountOptions, recent, metrics, runtime, sessions, trend] = await Promise.all([
     pool.query(`SELECT id, email FROM mail_accounts ORDER BY email`),
     pool.query(`SELECT mm.id, mm.alias_id, a.address, mm.sender, mm.subject, mm.mailbox_paths, mm.received_at
       FROM mail_messages mm LEFT JOIN aliases a ON a.id = mm.alias_id
       WHERE mm.mail_expires_at > NOW()
-      ORDER BY mm.received_at DESC LIMIT 50`),
+      ORDER BY mm.received_at DESC LIMIT 10`),
     pool.query(`SELECT
       (SELECT COUNT(*) FROM audit_logs WHERE action = 'query_success' AND created_at >= CURRENT_DATE)::int AS queries_today,
       (SELECT COUNT(*) FROM audit_logs WHERE action = 'query_failed' AND created_at >= CURRENT_DATE)::int AS query_failures_today,
@@ -800,13 +788,15 @@ app.get('/api/admin/state', ...adminApi(async (req, res) => {
       (SELECT COUNT(*) FROM mail_messages WHERE received_at >= CURRENT_DATE AND received_at < CURRENT_DATE + INTERVAL '1 day')::int AS mail_received_today,
       (SELECT COUNT(*) FROM mail_messages WHERE received_at >= CURRENT_DATE - INTERVAL '1 day' AND received_at < CURRENT_DATE)::int AS mail_received_yesterday,
       (SELECT COUNT(*) FROM mail_accounts)::int AS mail_accounts,
+      (SELECT count(*) FROM api_sources WHERE last_error IS NOT NULL AND last_error<>'')::int AS source_errors,
+      (SELECT COUNT(*) FROM mail_accounts WHERE enabled AND status='error')::int AS errors,
       (SELECT COUNT(*) FROM aliases)::int AS total_aliases,
       (SELECT COUNT(*) FROM aliases WHERE enabled = TRUE)::int AS active_aliases,
       (SELECT COUNT(*) FROM aliases WHERE enabled = FALSE)::int AS disabled_aliases,
       (SELECT COUNT(*) FROM aliases WHERE token_encrypted IS NOT NULL)::int AS recoverable_aliases,
       (SELECT COUNT(*) FROM aliases WHERE created_at >= CURRENT_DATE - INTERVAL '6 days')::int AS aliases_created_last_7_days,
-      (SELECT COUNT(*) FROM mail_messages WHERE code_encrypted IS NOT NULL AND received_at >= CURRENT_DATE AND received_at < CURRENT_DATE + INTERVAL '1 day')::int AS codes_extracted_today,
-      (SELECT COUNT(*) FROM mail_messages WHERE code_encrypted IS NOT NULL AND received_at >= CURRENT_DATE - INTERVAL '1 day' AND received_at < CURRENT_DATE)::int AS codes_extracted_yesterday,
+      (SELECT COUNT(*) FROM mail_messages WHERE code_expires_at IS NOT NULL AND received_at >= CURRENT_DATE AND received_at < CURRENT_DATE + INTERVAL '1 day')::int AS codes_extracted_today,
+      (SELECT COUNT(*) FROM mail_messages WHERE code_expires_at IS NOT NULL AND received_at >= CURRENT_DATE - INTERVAL '1 day' AND received_at < CURRENT_DATE)::int AS codes_extracted_yesterday,
       (SELECT COUNT(*) FROM totp_entries)::int AS totp_accounts,
       (SELECT COUNT(*) FROM totp_entries WHERE created_at >= CURRENT_DATE AND created_at < CURRENT_DATE + INTERVAL '1 day')::int AS totp_created_today`),
     pool.query(
@@ -816,13 +806,22 @@ app.get('/api/admin/state', ...adminApi(async (req, res) => {
       [String(workerFreshSeconds)]
     ),
     pool.query(`SELECT session_id, user_agent, created_at, expires_at, (id_hash = $1) AS current
-      FROM sessions WHERE user_id = $2 AND expires_at > NOW() ORDER BY created_at DESC`, [currentSessionHash, req.admin.id])
+      FROM sessions WHERE user_id = $2 AND expires_at > NOW() ORDER BY created_at DESC`, [currentSessionHash, req.admin.id]),
+    pool.query(`SELECT to_char(current_date - n, 'MM/DD') AS label, count(m.id)::int AS count
+      FROM generate_series(6, 0, -1) AS n LEFT JOIN mail_messages m
+      ON m.received_at >= current_date - n AND m.received_at < current_date - n + 1 GROUP BY n ORDER BY n DESC`)
   ]);
+  const config = await settings();
+  const maintenance = await pool.query('SELECT operation,status,step FROM maintenance_jobs ORDER BY id DESC LIMIT 1');
   res.json({
     csrfToken: req.admin.csrf_token,
+    maintenance:maintenance.rows[0],
+    update:config.release_version && !config.check_error && isNewer(config.release_version,build.version) ? config.release_version : null,
     admin: { email: req.admin.email, totpEnabled: Boolean(req.admin.totp_secret_encrypted) },
     accountOptions: accountOptions.rows,
     recent: recent.rows,
+    trend: trend.rows,
+    mailRetentionDays:config.retention,
     metrics: metrics.rows[0],
     runtime: runtime.rows,
     sessions: sessions.rows
@@ -830,7 +829,6 @@ app.get('/api/admin/state', ...adminApi(async (req, res) => {
 }));
 
 app.get('/api/admin/lists/:resource', ...adminApi(async (req, res) => {
-  noStore(res);
   const resource = String(req.params.resource || '');
   const requestedPage = Math.max(1, Number.parseInt(req.query.page, 10) || 1);
   const pageSize = Math.max(1, Math.min(50, Number.parseInt(req.query.pageSize, 10) || 10));
@@ -841,9 +839,12 @@ app.get('/api/admin/lists/:resource', ...adminApi(async (req, res) => {
 
   if (resource === 'accounts') {
     params = [keyword];
-    const where = `WHERE ($1 = '' OR email ILIKE '%' || $1 || '%' OR provider ILIKE '%' || $1 || '%' OR status ILIKE '%' || $1 || '%')`;
+    const filter = req.query.status;
+    const condition = filter==='error' ? "AND enabled AND status='error'" :
+      filter==='pending' ? 'AND pending_auth' : filter==='paused' ? 'AND NOT enabled AND NOT pending_auth' : '';
+    const where = `WHERE ($1 = '' OR email ILIKE '%' || $1 || '%' OR provider ILIKE '%' || $1 || '%' OR status ILIKE '%' || $1 || '%' OR account_label ILIKE '%' || $1 || '%') ${condition}`;
     countSql = `SELECT COUNT(*)::int AS total FROM mail_accounts ${where}`;
-    rowsSql = `SELECT id, email, provider, host, port, secure, enabled, status, last_error, last_synced_at, sync_requested_at, created_at
+    rowsSql = `SELECT id, email, account_label, pending_auth, (oauth_refresh IS NOT NULL) AS oauth, provider, host, port, secure, enabled, status, last_error, last_synced_at, last_checked_at, sync_requested_at, next_retry_at, created_at
       FROM mail_accounts ${where} ORDER BY id DESC LIMIT $2 OFFSET $3`;
   } else if (resource === 'aliases') {
     const accountId = Number.parseInt(req.query.accountId, 10) || null;
@@ -851,11 +852,13 @@ app.get('/api/admin/lists/:resource', ...adminApi(async (req, res) => {
     params = [keyword, accountId, enabled];
     const where = `WHERE ($1 = '' OR a.address ILIKE '%' || $1 || '%' OR a.label ILIKE '%' || $1 || '%')
       AND ($2::bigint IS NULL OR a.mail_account_id = $2)
-      AND ($3::boolean IS NULL OR a.enabled = $3)`;
+      AND ($3::boolean IS NULL OR a.enabled = $3)
+      ${req.query.status === 'expired' ? 'AND a.token_expires_at <= NOW()' : ''}`;
     countSql = `SELECT COUNT(*)::int AS total FROM aliases a ${where}`;
     rowsSql = `SELECT a.id, a.mail_account_id, m.email AS mail_account_email, a.address, a.label, a.enabled,
-      a.token_hint, a.token_expires_at, a.created_at, (a.token_encrypted IS NOT NULL) AS token_recoverable,
-      (SELECT received_at FROM verification_messages v WHERE v.alias_id = a.id ORDER BY received_at DESC LIMIT 1) AS last_received_at
+      a.token_hint, a.token_expires_at, a.created_at,
+      (SELECT count(*)::int FROM mail_messages WHERE alias_id = a.id) AS message_count, (a.token_encrypted IS NOT NULL) AS token_recoverable,
+      (SELECT received_at FROM mail_messages v WHERE v.alias_id = a.id ORDER BY received_at DESC LIMIT 1) AS last_received_at
       FROM aliases a JOIN mail_accounts m ON m.id = a.mail_account_id ${where}
       ORDER BY a.id DESC LIMIT $4 OFFSET $5`;
   } else if (resource === 'totp') {
@@ -868,17 +871,26 @@ app.get('/api/admin/lists/:resource', ...adminApi(async (req, res) => {
     params = [keyword];
     const where = `WHERE ($1 = '' OR sender ILIKE '%' || $1 || '%' OR subject ILIKE '%' || $1 || '%' OR recipient_headers ILIKE '%' || $1 || '%')`;
     countSql = `SELECT COUNT(*)::int AS total FROM unmatched_messages ${where}`;
-    rowsSql = `SELECT id, sender, subject, mailbox_paths, recipient_headers, received_at
+    rowsSql = `SELECT id, mail_account_id, sender, subject, mailbox_paths, recipient_headers, received_at
       FROM unmatched_messages ${where} ORDER BY received_at DESC, id DESC LIMIT $2 OFFSET $3`;
   } else if (resource === 'audit' || resource === 'security-audit') {
-    params = [keyword];
+    const {from='',to='',result=''} = req.query;
+    const valid = d => d==='' || (typeof d==='string' && /^\d{4}-\d\d-\d\d$/.test(d) &&
+      Number.isFinite(Date.parse(d)) && new Date(d).toISOString().startsWith(d));
+    if (!valid(from) || !valid(to) || (from && to && from>to) || !['','error','other'].includes(result)) {
+      return res.status(400).json({error:'请检查日期范围和日志类别'});
+    }
+    params = [keyword,from || null,to || null,result];
     const securityWhere = resource === 'security-audit'
       ? `AND action ~ '(login|session|password|secret|totp|mail_account)'`
       : '';
-    const where = `WHERE ($1 = '' OR actor ILIKE '%' || $1 || '%' OR action ILIKE '%' || $1 || '%' OR target ILIKE '%' || $1 || '%' OR detail ILIKE '%' || $1 || '%') ${securityWhere}`;
+    const where = `WHERE ($1 = '' OR actor ILIKE '%' || $1 || '%' OR action ILIKE '%' || $1 || '%' OR target ILIKE '%' || $1 || '%' OR detail ILIKE '%' || $1 || '%') ${securityWhere}
+      AND ($2::date IS NULL OR created_at >= $2::date)
+      AND ($3::date IS NULL OR created_at < $3::date + 1)
+      AND ($4='' OR ($4='error')=(action ~ '(fail|error|denied|maintenance|rolled_back)' OR detail LIKE '%失败%' OR (actor LIKE 'api:%' AND (detail ~ '^[45][0-9]{2}$' OR detail LIKE '上游返回 HTTP%'))))`;
     countSql = `SELECT COUNT(*)::int AS total FROM audit_logs ${where}`;
     rowsSql = `SELECT actor, action, target, detail, created_at FROM audit_logs ${where}
-      ORDER BY created_at DESC LIMIT $2 OFFSET $3`;
+      ORDER BY created_at DESC LIMIT $5 OFFSET $6`;
   } else {
     return res.status(404).json({ error: '后台列表不存在' });
   }
@@ -896,7 +908,6 @@ app.get('/api/admin/lists/:resource', ...adminApi(async (req, res) => {
 }));
 
 app.get('/api/admin/search', ...adminApi(async (req, res) => {
-  noStore(res);
   const keyword = String(req.query.keyword || '').trim().slice(0, 120);
   if (!keyword) return res.json({ results: [] });
   const [accounts, aliases, totps, messages] = await Promise.all([
@@ -923,13 +934,16 @@ app.get('/api/admin/search', ...adminApi(async (req, res) => {
 }));
 
 app.post('/api/admin/mail-account/:id/sync', ...adminApi(async (req, res) => {
+  const days = Number(req.body?.days || 0);
+  if (!Number.isInteger(days) || days < 0 || days > (await settings()).retention) return res.status(400).json({ error: '补收范围超出保留期' });
   const result = await pool.query(
-    `UPDATE mail_accounts SET sync_requested_at = NOW(), status = 'pending', updated_at = NOW()
+    `UPDATE mail_accounts SET next_retry_at = NULL, backfill_days = COALESCE(NULLIF($2, 0), backfill_days), sync_requested_at = NOW(), status = 'pending', updated_at = NOW()
      WHERE id = $1 AND enabled = TRUE RETURNING email`,
-    [req.params.id]
+    [req.params.id, days]
   );
   if (!result.rowCount) return res.status(404).json({ error: '母邮箱不存在或已停用' });
-  await audit({ actor: `user:${req.admin.id}`, action: 'mail_sync_requested', target: result.rows[0].email, ip: extractClientIp(req) });
+  await pool.query("UPDATE mail_import_items SET next_retry_at = NULL WHERE mail_account_id=$1 AND status='retry_wait'", [req.params.id]);
+  await audit({ actor: `user:${req.admin.id}`, action: 'mail_sync_requested', target: result.rows[0].email, detail: days ? '补收天数 ' + days : '普通同步', ip: extractClientIp(req) });
   res.json({ ok: true });
 }));
 
@@ -940,9 +954,7 @@ app.post('/api/admin/mail-accounts/import', ...adminApi(async (req, res) => {
 
   const parsed = requested.map(parseImportAccount);
   const seen = new Set();
-  const client = await pool.connect();
-  try {
-    await client.query('BEGIN');
+  const job = await transaction(async client => {
     const jobResult = await client.query(
       `INSERT INTO mail_import_jobs(admin_id, import_type, total_count, waiting_count, status)
        VALUES ($1, 'mail_accounts', $2, $2, 'queued') RETURNING *`,
@@ -969,19 +981,13 @@ app.post('/api/admin/mail-accounts/import', ...adminApi(async (req, res) => {
        ) s WHERE j.id = s.job_id`,
       [job.id]
     );
-    await client.query('COMMIT');
-    await audit({ actor: `user:${req.admin.id}`, action: 'mail_accounts_imported', target: String(job.id), detail: `requested=${parsed.length}`, ip: extractClientIp(req) });
-    res.status(202).json({ ok: true, jobId: job.id, total: parsed.length });
-  } catch (error) {
-    await client.query('ROLLBACK');
-    throw error;
-  } finally {
-    client.release();
-  }
+    return job;
+  });
+  await audit({ actor: `user:${req.admin.id}`, action: 'mail_accounts_imported', target: String(job.id), detail: `requested=${parsed.length}`, ip: extractClientIp(req) });
+  res.status(202).json({ ok: true, jobId: job.id, total: parsed.length });
 }));
 
 app.get('/api/admin/mail-import-jobs/:id', ...adminApi(async (req, res) => {
-  noStore(res);
   const [jobResult, itemsResult] = await Promise.all([
     pool.query('SELECT * FROM mail_import_jobs WHERE id = $1 AND admin_id = $2', [req.params.id, req.admin.id]),
     pool.query(
@@ -1020,7 +1026,6 @@ app.post('/api/admin/mail-import-jobs/:id/retry', ...adminApi(async (req, res) =
 }));
 
 app.get('/api/admin/mailbox-tree', ...adminApi(async (req, res) => {
-  noStore(res);
   const keyword = String(req.query.keyword || '').trim().toLowerCase().slice(0, 120);
   const page = Math.max(1, Number.parseInt(req.query.page, 10) || 1);
   const limit = Math.max(1, Math.min(50, Number.parseInt(req.query.limit, 10) || 20));
@@ -1041,7 +1046,6 @@ app.get('/api/admin/mailbox-tree', ...adminApi(async (req, res) => {
 }));
 
 app.get('/api/admin/messages', ...adminApi(async (req, res) => {
-  noStore(res);
   const accountId = Number.parseInt(req.query.mailAccountId, 10) || null;
   const aliasId = Number.parseInt(req.query.aliasId, 10) || null;
   const keyword = String(req.query.keyword || '').trim().slice(0, 120);
@@ -1094,10 +1098,9 @@ app.get('/api/admin/messages', ...adminApi(async (req, res) => {
 }));
 
 app.get('/api/admin/messages/:id', ...adminApi(async (req, res) => {
-  noStore(res);
   const result = await pool.query(
     `SELECT mm.id, a.address, mm.sender, mm.recipients_encrypted, mm.subject, mm.mailbox_paths,
-       mm.body_text_encrypted, mm.received_at
+       mm.body_text_encrypted, mm.truncated, mm.received_at
      FROM mail_messages mm LEFT JOIN aliases a ON a.id = mm.alias_id
      WHERE mm.id = $1 AND mm.mail_expires_at > NOW()`,
     [req.params.id]
@@ -1134,14 +1137,13 @@ app.post('/api/admin/mail-account', ...adminApi(async (req, res) => {
   if (!validEmail(email) || appPassword.length < 8) {
     return res.status(400).json({ error: '请填写有效的邮箱和授权密码' });
   }
+  if ((await pool.query('SELECT id FROM mail_accounts WHERE email=$1', [email])).rowCount) {
+    return res.status(409).json({ error: '该母邮箱已存在，更新授权请使用编辑入口' });
+  }
   await testImap({ email, password: appPassword, ...config });
   const result = await pool.query(
     `INSERT INTO mail_accounts(email, provider, app_password_encrypted, host, port, secure, status, last_error)
      VALUES ($1, $2, $3, $4, $5, $6, 'connected', NULL)
-     ON CONFLICT (email) DO UPDATE SET app_password_encrypted = EXCLUDED.app_password_encrypted,
-       provider = EXCLUDED.provider, host = EXCLUDED.host, port = EXCLUDED.port,
-       secure = EXCLUDED.secure, enabled = TRUE,
-       status = 'connected', last_error = NULL, updated_at = NOW()
      RETURNING id, email, provider`,
     [email, config.provider, encrypt(appPassword), config.host, config.port, config.secure]
   );
@@ -1155,39 +1157,32 @@ app.patch('/api/admin/mail-account/:id', ...adminApi(async (req, res) => {
   const email = normalizeEmail(req.body.email);
   const config = mailAccountConfig(req.body, current.rows[0]);
   const suppliedPassword = String(req.body.appPassword || '').trim();
+  if ((current.rows[0].pending_auth || current.rows[0].oauth_refresh) && !suppliedPassword) return res.status(400).json({error:'请先填写授权密码或使用 Microsoft 授权'});
   if (suppliedPassword && suppliedPassword.length < 8) {
     return res.status(400).json({ error: '邮箱授权密码至少需要 8 个字符' });
   }
-  if (config.provider !== current.rows[0].provider && !suppliedPassword) {
-    return res.status(400).json({ error: '切换邮箱服务商时需要填写对应的新授权密码' });
+  if (config.provider !== current.rows[0].provider || email !== current.rows[0].email) {
+    return res.status(409).json({ error: '更换地址或服务商请单独添加新母邮箱，保留原邮箱和同步记录' });
   }
   const appPassword = suppliedPassword || decrypt(current.rows[0].app_password_encrypted);
-  if (!validEmail(email)) {
-    return res.status(400).json({ error: '请填写有效的邮箱地址' });
-  }
   await testImap({ email, password: appPassword, ...config });
   const result = await pool.query(
-    `UPDATE mail_accounts SET email = $1, provider = $2, host = $3, port = $4,
-       secure = $5, app_password_encrypted = $6, status = 'connected', last_error = NULL,
-       updated_at = NOW() WHERE id = $7 RETURNING id, email, provider`,
-    [email, config.provider, config.host, config.port, config.secure,
-      suppliedPassword ? encrypt(suppliedPassword) : current.rows[0].app_password_encrypted, req.params.id]
+    `UPDATE mail_accounts SET host = $1, port = $2, secure = $3,
+       pending_auth = FALSE, oauth_refresh=NULL, oauth_access=NULL, oauth_expires=NULL,
+       app_password_encrypted = COALESCE($4, app_password_encrypted), status = 'connected', last_error = NULL,
+       next_retry_at = NULL, sync_requested_at = NOW(), updated_at = NOW() WHERE id = $5 RETURNING id, email, provider`,
+    [config.host, config.port, config.secure, suppliedPassword ? encrypt(suppliedPassword) : null, req.params.id]
   );
+  if (!result.rowCount) return res.status(404).json({ error: '母邮箱不存在' });
+  await pool.query(`UPDATE mail_import_items SET next_retry_at = NULL WHERE mail_account_id=$1 AND status='retry_wait'`, [req.params.id]);
   await audit({ actor: `user:${req.admin.id}`, action: 'mail_account_edited', target: result.rows[0].email, ip: extractClientIp(req) });
   res.json({ ok: true, account: result.rows[0] });
 }));
 
 app.post('/api/admin/mail-account/:id/secrets', ...adminApi(async (req, res) => {
-  noStore(res);
   const ip = extractClientIp(req);
   const limit = rateLimit(`admin-mail-secret:${req.admin.id}:${ip}`, 10, 15 * 60 * 1000);
   if (!limit.allowed) return res.status(429).json({ error: '敏感信息查看过于频繁，请稍后再试' });
-
-  const passwordResult = await pool.query('SELECT password_hash FROM users WHERE id = $1', [req.admin.id]);
-  if (!passwordResult.rowCount || !(await verifyPassword(String(req.body.password || ''), passwordResult.rows[0].password_hash))) {
-    await audit({ actor: `user:${req.admin.id}`, action: 'mail_account_secret_reveal_failed', target: String(req.params.id), ip });
-    return res.status(403).json({ error: '当前管理员密码不正确' });
-  }
 
   const result = await pool.query(
     `SELECT email, provider, host, port, app_password_encrypted
@@ -1196,6 +1191,7 @@ app.post('/api/admin/mail-account/:id/secrets', ...adminApi(async (req, res) => 
   );
   if (!result.rowCount) return res.status(404).json({ error: '母邮箱不存在' });
   const account = result.rows[0];
+  if (!account.app_password_encrypted) return res.status(409).json({error:'当前记录未保存授权密码'});
   await audit({ actor: `user:${req.admin.id}`, action: 'mail_account_secret_revealed', target: account.email, ip });
   res.json({
     email: account.email,
@@ -1207,7 +1203,7 @@ app.post('/api/admin/mail-account/:id/secrets', ...adminApi(async (req, res) => 
 }));
 
 app.post('/api/admin/mail-account/:id/toggle', ...adminApi(async (req, res) => {
-  const result = await pool.query('UPDATE mail_accounts SET enabled = NOT enabled, updated_at = NOW() WHERE id = $1 RETURNING email, enabled', [req.params.id]);
+  const result = await pool.query('UPDATE mail_accounts SET enabled = NOT enabled, updated_at = NOW() WHERE id = $1 AND NOT pending_auth RETURNING email, enabled', [req.params.id]);
   if (!result.rowCount) return res.status(404).json({ error: '母邮箱不存在' });
   await audit({ actor: `user:${req.admin.id}`, action: 'mail_account_toggled', target: result.rows[0].email, ip: extractClientIp(req) });
   res.json({ ok: true });
@@ -1225,17 +1221,11 @@ app.post('/api/admin/aliases', ...adminApi(async (req, res) => {
   const label = String(req.body.label || '').trim().slice(0, 80);
   const accountId = Number(req.body.mailAccountId);
   const expiresDays = req.body.expiresDays ? Math.max(1, Math.min(3650, Number(req.body.expiresDays))) : null;
-  if (!validEmail(address) || !accountId) return res.status(400).json({ error: '请填写有效的子邮箱' });
-  const token = `cv_${randomToken(24)}`;
-  const result = await pool.query(
-    `INSERT INTO aliases(mail_account_id, address, label, token_digest, token_encrypted, token_hint, token_expires_at)
-     VALUES ($1, $2, $3, $4, $5, $6,
-       CASE WHEN $7::int IS NULL THEN NULL ELSE NOW() + ($7::text || ' days')::interval END)
-     RETURNING id, address`,
-    [accountId, address, label, digest(token), encrypt(token), token.slice(-6), expiresDays]
-  );
+  if (!validEmail(address) || !Number.isSafeInteger(accountId) || accountId < 1 || (expiresDays !== null && !Number.isInteger(expiresDays))) return res.status(400).json({ error: '请填写有效的子邮箱' });
+  const created = await createAlias(pool, accountId, address, label, { expiresDays });
+  if (!created) return res.status(409).json({ error: '该子邮箱已经存在' });
   await audit({ actor: `user:${req.admin.id}`, action: 'alias_created', target: address, ip: extractClientIp(req) });
-  res.status(201).json({ ok: true, alias: result.rows[0], token });
+  res.status(201).json({ ok: true, ...created });
 }));
 
 app.patch('/api/admin/aliases/:id', ...adminApi(async (req, res) => {
@@ -1244,31 +1234,41 @@ app.patch('/api/admin/aliases/:id', ...adminApi(async (req, res) => {
   const accountId = Number(req.body.mailAccountId);
   const expiryMode = String(req.body.expiryMode || 'keep');
   const expiresDays = Math.max(1, Math.min(3650, Number(req.body.expiresDays || 30)));
-  if (!validEmail(address) || !accountId || !['keep', 'never', 'days'].includes(expiryMode)) {
+  if (!validEmail(address) || !Number.isSafeInteger(accountId) || !Number.isInteger(expiresDays) || !['keep', 'never', 'days'].includes(expiryMode)) {
     return res.status(400).json({ error: '请填写有效的子邮箱配置' });
   }
-  const result = await pool.query(
-    `UPDATE aliases SET mail_account_id = $1, address = $2, label = $3,
-       token_expires_at = CASE
-         WHEN $4 = 'keep' THEN token_expires_at
-         WHEN $4 = 'never' THEN NULL
-         ELSE NOW() + ($5::text || ' days')::interval
-       END,
-       updated_at = NOW()
-     WHERE id = $6 RETURNING id, address`,
-    [accountId, address, label, expiryMode, String(expiresDays), req.params.id]
-  );
-  if (!result.rowCount) return res.status(404).json({ error: '子邮箱不存在' });
-  await audit({ actor: `user:${req.admin.id}`, action: 'alias_edited', target: address, ip: extractClientIp(req) });
-  res.json({ ok: true, alias: result.rows[0] });
+  const result = await transaction(async db => {
+    const { rows: [old] } = await db.query('SELECT * FROM aliases WHERE id = $1 FOR UPDATE', [req.params.id]);
+    if (!old) return null;
+    const changed = old.address !== address || Number(old.mail_account_id) !== accountId;
+    if (changed && req.body.confirmRebind !== true) return { confirm: true };
+    if (changed) {
+      await db.query('UPDATE mail_messages SET assignment_locked = TRUE, alias_id = NULL WHERE alias_id = $1', [old.id]);
+      await db.query('DELETE FROM verification_messages WHERE alias_id = $1', [old.id]);
+      const token = 'cv_' + randomToken(24);
+      await db.query(
+        `UPDATE aliases SET mail_account_id = $1, address = $2, token_digest = $3, token_encrypted = $4,
+         token_hint = $5, key_version = key_version + 1, exported_at = NULL, bound_since = NOW()
+         WHERE id = $6`, [accountId, address, digest(token), encrypt(token), token.slice(-6), old.id]);
+    }
+    const updated = await db.query(
+      `UPDATE aliases SET label = $1, token_expires_at = CASE WHEN $2 = 'keep' THEN token_expires_at
+        WHEN $2 = 'never' THEN NULL ELSE NOW() + $3::int * INTERVAL '1 day' END,
+        updated_at = NOW() WHERE id = $4 RETURNING id, address`, [label, expiryMode, expiresDays, old.id]);
+    return { alias: updated.rows[0], changed, previous: old.mail_account_id + '/' + old.address };
+  });
+  if (!result) return res.status(404).json({ error: '子邮箱不存在' });
+  if (result.confirm) return res.status(409).json({ error: '请确认更换绑定，原查询密钥会立即失效' });
+  await audit({ actor: 'user:' + req.admin.id, action: result.changed ? 'alias_rebound' : 'alias_edited',
+    target: address, detail: result.changed ? result.previous + ' → ' + accountId + '/' + address : '', ip: extractClientIp(req) });
+  res.json({ ok: true, alias: result.alias });
 }));
 
 app.get('/api/admin/aliases/export', ...adminApi(async (req, res) => {
-  noStore(res);
   const mode = String(req.query.mode || 'new').trim().toLowerCase();
   if (!['new', 'all'].includes(mode)) return res.status(400).json({ error: '导出方式无效' });
   const result = await pool.query(
-    `SELECT a.id, a.address, a.token_encrypted
+    `SELECT a.id, a.address, a.token_encrypted, a.key_version, a.enabled, a.token_expires_at
      FROM aliases a JOIN mail_accounts m ON m.id = a.mail_account_id
      WHERE ($1 = 'all' OR a.exported_at IS NULL)
      ORDER BY m.email, a.address`
@@ -1282,7 +1282,7 @@ app.get('/api/admin/aliases/export', ...adminApi(async (req, res) => {
       continue;
     }
     try {
-      aliases.push({ id: row.id, address: row.address, token: decrypt(row.token_encrypted) });
+      aliases.push({ id: row.id, version: row.key_version, address: row.address, token: decrypt(row.token_encrypted) });
     } catch (_error) {
       skipped += 1;
     }
@@ -1291,13 +1291,15 @@ app.get('/api/admin/aliases/export', ...adminApi(async (req, res) => {
   if (mode === 'new' && aliases.length) {
     exportToken = randomToken(24);
     await pool.query(
-      `INSERT INTO alias_export_batches(id_hash, admin_id, alias_ids, expires_at)
-       VALUES ($1, $2, $3::bigint[], NOW() + INTERVAL '30 minutes')`,
-      [digest(exportToken), req.admin.id, aliases.map((row) => row.id)]
+      `INSERT INTO alias_export_batches(id_hash, admin_id, alias_ids, key_versions, expires_at)
+       VALUES ($1, $2, $3::bigint[], $4::int[], NOW() + INTERVAL '30 minutes')`,
+      [digest(exportToken), req.admin.id, aliases.map((row) => row.id), aliases.map((row) => row.version)]
     );
   }
   await audit({ actor: `user:${req.admin.id}`, action: 'aliases_export_prepared', detail: `mode=${mode};exported=${aliases.length};skipped=${skipped}`, ip: extractClientIp(req) });
-  res.json({ aliases: aliases.map(({ address, token }) => ({ address, token })), skipped, mode, exportToken });
+  res.json({ aliases: aliases.map(({ address, token }) => ({ address, token })), skipped, mode, exportToken,
+    disabled: result.rows.filter(row => !row.enabled).length,
+    expired: result.rows.filter(row => row.token_expires_at && row.token_expires_at <= new Date()).length });
 }));
 
 app.post('/api/admin/aliases/export/confirm', ...adminApi(async (req, res) => {
@@ -1308,28 +1310,26 @@ app.post('/api/admin/aliases/export/confirm', ...adminApi(async (req, res) => {
   if (!exportToken && !suppliedIds.length) return res.status(400).json({ error: '没有需要确认的导出记录' });
   if (suppliedIds.length > 100) return res.status(400).json({ error: '一次最多确认 100 个邮箱' });
 
-  const client = await pool.connect();
-  try {
-    await client.query('BEGIN');
+  const updated = await transaction(async client => {
     let aliasIds = suppliedIds;
+    let versions = null;
     if (exportToken) {
       const batch = await client.query(
-        `SELECT alias_ids FROM alias_export_batches
+        `SELECT alias_ids, key_versions FROM alias_export_batches
          WHERE id_hash = $1 AND admin_id = $2 AND expires_at > NOW()
          FOR UPDATE`,
         [digest(exportToken), req.admin.id]
       );
-      if (!batch.rowCount) {
-        await client.query('ROLLBACK');
-        return res.status(400).json({ error: '导出确认已过期，请重新导出' });
-      }
-      aliasIds = batch.rows[0].alias_ids.map(Number);
+      if (!batch.rowCount) return null;
+      aliasIds = batch.rows[0].alias_ids;
+      versions = batch.rows[0].key_versions;
     }
     const updated = await client.query(
       `UPDATE aliases SET exported_at = NOW()
-       WHERE id = ANY($1::bigint[]) AND exported_at IS NULL
+       FROM unnest($1::bigint[], $2::integer[]) AS batch(alias_id, version)
+       WHERE id = batch.alias_id AND key_version = COALESCE(batch.version, 1) AND exported_at IS NULL
        RETURNING id`,
-      [aliasIds]
+      [aliasIds, versions]
     );
     if (exportToken) {
       await client.query(
@@ -1337,15 +1337,12 @@ app.post('/api/admin/aliases/export/confirm', ...adminApi(async (req, res) => {
         [digest(exportToken)]
       );
     }
-    await client.query('COMMIT');
-    await audit({ actor: `user:${req.admin.id}`, action: 'aliases_exported', detail: `exported=${updated.rowCount};skipped=0`, ip: extractClientIp(req) });
-    res.json({ ok: true, confirmed: updated.rowCount });
-  } catch (error) {
-    await client.query('ROLLBACK');
-    throw error;
-  } finally {
-    client.release();
-  }
+
+    return updated;
+  });
+  if (!updated) return res.status(400).json({ error: '导出确认已过期，请重新导出' });
+  await audit({ actor: `user:${req.admin.id}`, action: 'aliases_exported', detail: `exported=${updated.rowCount};skipped=0`, ip: extractClientIp(req) });
+  res.json({ ok: true, confirmed: updated.rowCount });
 }));
 
 app.post('/api/admin/aliases/import', ...adminApi(async (req, res) => {
@@ -1365,14 +1362,8 @@ app.post('/api/admin/aliases/import', ...adminApi(async (req, res) => {
       skipped.push({ address, reason: '邮箱格式无效' });
       continue;
     }
-    const token = `cv_${randomToken(24)}`;
-    const result = await pool.query(
-      `INSERT INTO aliases(mail_account_id, address, label, token_digest, token_encrypted, token_hint)
-       VALUES ($1, $2, $3, $4, $5, $6)
-       ON CONFLICT (address) DO NOTHING RETURNING id, address`,
-      [accountId, address, label, digest(token), encrypt(token), token.slice(-6)]
-    );
-    if (result.rowCount) created.push({ id: result.rows[0].id, address, token });
+    const entry = await createAlias(pool, accountId, address, label);
+    if (entry) created.push({ ...entry.alias, token: entry.token });
     else skipped.push({ address, reason: '子邮箱已存在' });
   }
   await audit({ actor: `user:${req.admin.id}`, action: 'aliases_imported', target: account.rows[0].email, detail: `created=${created.length};skipped=${skipped.length}`, ip: extractClientIp(req) });
@@ -1383,10 +1374,11 @@ app.post('/api/admin/aliases/:id/regenerate', ...adminApi(async (req, res) => {
   const token = `cv_${randomToken(24)}`;
   const result = await pool.query(
     `UPDATE aliases SET token_digest = $1, token_encrypted = $2, token_hint = $3,
-     enabled = TRUE, updated_at = NOW() WHERE id = $4 RETURNING address`,
+     key_version = key_version + 1, exported_at = NULL, updated_at = NOW()
+     WHERE id = $4 AND (token_expires_at IS NULL OR token_expires_at > NOW()) RETURNING address`,
     [digest(token), encrypt(token), token.slice(-6), req.params.id]
   );
-  if (!result.rowCount) return res.status(404).json({ error: '子邮箱不存在' });
+  if (!result.rowCount) return res.status(404).json({ error: '子邮箱不存在或已过期，请先编辑有效期' });
   await audit({ actor: `user:${req.admin.id}`, action: 'alias_token_regenerated', target: result.rows[0].address, ip: extractClientIp(req) });
   res.json({ ok: true, token });
 }));
@@ -1399,17 +1391,9 @@ app.post('/api/admin/aliases/:id/toggle', ...adminApi(async (req, res) => {
 }));
 
 app.post('/api/admin/aliases/:id/secrets', ...adminApi(async (req, res) => {
-  noStore(res);
   const ip = extractClientIp(req);
   const limit = rateLimit(`admin-secret:${req.admin.id}:${ip}`, 10, 15 * 60 * 1000);
   if (!limit.allowed) return res.status(429).json({ error: '敏感信息查看过于频繁，请稍后再试' });
-
-  const password = String(req.body.password || '');
-  const passwordResult = await pool.query('SELECT password_hash FROM users WHERE id = $1', [req.admin.id]);
-  if (!passwordResult.rowCount || !(await verifyPassword(password, passwordResult.rows[0].password_hash))) {
-    await audit({ actor: `user:${req.admin.id}`, action: 'alias_secrets_reveal_failed', target: String(req.params.id), ip });
-    return res.status(403).json({ error: '当前管理员密码不正确' });
-  }
 
   const result = await pool.query(
     `SELECT address, token_encrypted FROM aliases WHERE id = $1`,
@@ -1426,16 +1410,9 @@ app.post('/api/admin/aliases/:id/secrets', ...adminApi(async (req, res) => {
 }));
 
 app.post('/api/admin/totp-entries/:id/secrets', ...adminApi(async (req, res) => {
-  noStore(res);
   const ip = extractClientIp(req);
   const limit = rateLimit(`admin-totp-secret:${req.admin.id}:${ip}`, 10, 15 * 60 * 1000);
   if (!limit.allowed) return res.status(429).json({ error: '敏感信息查看过于频繁，请稍后再试' });
-
-  const passwordResult = await pool.query('SELECT password_hash FROM users WHERE id = $1', [req.admin.id]);
-  if (!passwordResult.rowCount || !(await verifyPassword(String(req.body.password || ''), passwordResult.rows[0].password_hash))) {
-    await audit({ actor: `user:${req.admin.id}`, action: 'totp_secret_reveal_failed', target: String(req.params.id), ip });
-    return res.status(403).json({ error: '当前管理员密码不正确' });
-  }
 
   const result = await pool.query(
     `SELECT id, secret_encrypted, issuer, account_name, legacy_alias_address
@@ -1515,9 +1492,22 @@ app.post('/api/admin/logout', ...adminApi(async (req, res) => {
   res.json({ ok: true });
 }));
 
-app.use((error, req, res, _next) => {
-  console.error(error);
+app.get('/microsoft-callback',adminNetwork,(_req,res) => {
   noStore(res);
+  res.sendFile(path.join(__dirname,'..','public','microsoft.html'));
+});
+require('./microsoft').registerMicrosoft(app, adminApi, testImap);
+registerOperations(app, adminApi);
+require('./reconciliation').registerReconciliation(app, adminApi);
+require('./integrations').registerIntegrations(app, adminApi);
+
+app.use((error, req, res, _next) => {
+  if (res.headersSent) return _next(error);
+  console.error('Request failed', req.method, req.route?.path, error.code || error.name);
+  noStore(res);
+  if (error.code === '22P02' || error.code === '22003' || error.type === 'entity.parse.failed') {
+    return res.status(400).json({ error: '请求参数格式无效' });
+  }
   if (error.code === '23505') {
     const message = error.constraint === 'mail_accounts_email_key'
       ? '该母邮箱已经存在'
@@ -1548,7 +1538,8 @@ async function start() {
   app.listen(port, '0.0.0.0', () => console.log(`Web server listening on port ${port}`));
 }
 
-start().catch((error) => {
+module.exports = app;
+if (require.main === module) start().catch((error) => {
   console.error(error);
   process.exit(1);
 });

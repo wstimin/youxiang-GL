@@ -1,5 +1,9 @@
 node_modules/
 .env
+.env.maintenance
+recovery-config/
+backups/
+approved-release.json
 npm-debug.log*
 data/
 *.log

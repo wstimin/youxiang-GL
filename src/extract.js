@@ -1,5 +1,7 @@
 'use strict';
 
+const parseAddresses = require('nodemailer/lib/addressparser');
+
 const { compile } = require('html-to-text');
 
 const convertHtml = compile({
@@ -147,12 +149,23 @@ function extractCode(subject, text, html) {
   return null;
 }
 
-function findAlias(rawHeaders, aliases) {
-  const haystack = String(rawHeaders || '').toLowerCase();
-  return aliases.find((alias) => {
-    const address = String(alias.address || '').toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    return new RegExp(`(^|[^a-z0-9.!#$%&'*+/=?^_{|}~-])${address}(?=$|[^a-z0-9.!#$%&'*+/=?^_{|}~-])`, 'i').test(haystack);
-  }) || null;
+function recipientAddresses(rawHeaders) {
+  const unfolded = String(rawHeaders || '').split(/\r?\n\r?\n/, 1)[0].replace(/\r?\n[ \t]+/g, ' ');
+  const addresses = new Set();
+  for (const line of unfolded.split(/\r?\n/)) {
+    const field = /^(?:delivered-to|x-original-to|envelope-to|x-envelope-to|to|cc):\s*(.*)$/i.exec(line);
+    if (!field) continue;
+    for (const entry of parseAddresses(field[1], { flatten: true })) {
+      if (entry.address) addresses.add(entry.address.trim().toLowerCase());
+    }
+  }
+  return addresses;
 }
 
-module.exports = { extractBodyText, extractCode, findAlias, normalizeText, publicSenderName, publicSenderText };
+function findAlias(rawHeaders, aliases) {
+  const recipients = rawHeaders instanceof Set ? rawHeaders : recipientAddresses(rawHeaders);
+  const matches = aliases.filter(alias => recipients.has(alias.address.toLowerCase()));
+  return matches.length === 1 && matches[0].enabled !== false ? matches[0] : null;
+}
+
+module.exports = { extractBodyText, extractCode, recipientAddresses, findAlias, normalizeText, publicSenderName, publicSenderText };

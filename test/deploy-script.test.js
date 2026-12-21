@@ -37,6 +37,10 @@ test('production deployment includes backups, log rotation, health wait, and rol
   assert.match(compose, /max-size: "10m"/);
   assert.match(compose, /max-file: "3"/);
   assert.match(compose, /BACKUP_RETENTION_DAYS/);
-  assert.match(backup, /pg_dump/);
+  assert.match(deployScript, /Date\.parse\(s\.heartbeat\) >= Date\.parse/);
+  assert.match(deployScript, /ROLLBACK_COMPATIBLE:-no/);
+  assert.match(backup, /pg_dump.*--file=/);
+  assert.match(backup, /gzip -t [^\n]+\n  mv /);
+  assert.doesNotMatch(backup, /pg_dump[^\n]+\|/);
   assert.match(backup, /-mtime "\+\$\{BACKUP_RETENTION_DAYS\}" -delete/);
 });

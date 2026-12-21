@@ -1,0 +1,11 @@
+[Unit]
+Description=CodeMail maintenance queue
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/icloud-hq
+UMask=0077
+TimeoutStartSec=2h
+ExecStart=/usr/bin/flock -n /run/codemail-maintenance.lock /usr/bin/node /opt/icloud-hq/maintenance.cjs

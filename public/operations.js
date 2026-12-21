@@ -1,0 +1,407 @@
+'use strict';
+
+async function loadOperations(name) {
+  const section = document.getElementById(name);
+  if (name === 'logs') {
+    const form = section.querySelector('form');
+    const show = async page => {
+      const filters = new URLSearchParams(new FormData(form));
+      const { rows, pagination } = await api(`/api/admin/lists/audit?${filters}&page=${page}&pageSize=25`);
+      section.querySelector('.table-wrap').innerHTML = table(['时间','操作者','操作','对象','详情'],rows.map(row =>
+        `<tr><td>${formatDate(row.created_at)}</td><td>${escapeHtml(auditActorLabel(row.actor))}</td><td>${escapeHtml(auditActionLabel(row.action))}</td><td>${escapeHtml(row.target)}</td><td>${escapeHtml(auditDetailLabel(row.detail))}</td></tr>`));
+      labelTable(section);
+      section.querySelector('.admin-pagination').innerHTML = `<button class="btn btn-secondary" ${pagination.page <= 1 ? 'disabled' : ''} data-page="${pagination.page-1}">上一页</button>第 ${pagination.page} / ${pagination.totalPages} 页，共 ${pagination.total} 条<button class="btn btn-secondary" ${pagination.page >= pagination.totalPages ? 'disabled' : ''} data-page="${pagination.page+1}">下一页</button>`;
+    };
+    section.querySelector('form').onsubmit = event => {
+      event.preventDefault();
+      show(1).catch(error => toastMessage(error.message));
+    };
+    section.onclick = event => {
+      const page = event.target.dataset.page;
+      if (page) show(Number(page)).catch(error => toastMessage(error.message));
+    };
+    return show(1);
+  }
+  const config = await api('/api/admin/system');
+  section.innerHTML = `<div class="section-head"><div><h2>系统设置</h2><p>当前版本 v${escapeHtml(config.version)} · ${escapeHtml(config.revision?.slice(0, 10) || '本地构建')}</p></div></div>
+    <div class="card"><div class="card-header"><h3>收信与刷新</h3></div>
+      <form class="form-grid ops-panel">
+        <label class="field">母邮箱轮询间隔（秒）<input type="number" name="poll" min="5" max="300" required value="${config.poll}"></label>
+        <label class="field">前台单邮箱刷新间隔（秒）<input type="number" name="refresh" min="30" max="300" required value="${config.refresh}"></label>
+        <label class="field">邮件保留天数<input type="number" name="retention" min="1" max="30" required value="${config.retention}"></label>
+        <p class="muted">下一轮收信生效。已有邮件仍按原到期时间清理。</p>
+        <button class="btn btn-primary">保存设置</button>
+      </form></div>
+    <div class="card"><div class="card-header"><h3>系统更新</h3><button type="button" class="btn btn-secondary">检查更新</button></div>
+      <div class="ops-panel"><div id="release-status"></div>
+      <div id="maintenance" aria-live="polite"></div>
+      <ol><li>核对发布说明、镜像摘要、剩余空间及数据库兼容性。</li><li>备份数据库和配置，验证能在隔离环境恢复。</li><li>更新应用，检查网页、数据库、收信进程及同步进度。</li><li>出现异常时暂停更新，按版本兼容性回退并复核邮件。</li></ol></div></div>`;
+  renderMaintenance(config);
+  section.querySelector('form').onsubmit = async event => {
+    event.preventDefault();
+    const form = new FormData(event.currentTarget);
+    try {
+      await api('/api/admin/system', {method:'PATCH',body:JSON.stringify({poll:Number(form.get('poll')),refresh:Number(form.get('refresh')),retention:Number(form.get('retention'))})});
+      await loadState();
+      toastMessage('设置已保存');
+    } catch (error) { toastMessage(error.message); }
+  };
+  section.querySelector('.card-header button').onclick = checkForUpdates;
+}
+
+const taskNames = {backup:'立即备份',verify:'备份并演练恢复',upgrade:'安装更新',rollback:'回退镜像'};
+const taskStates = {queued:'已排队',running:'执行中',failed:'失败',completed:'已完成',rolled_back:'已回退',maintenance:'需人工恢复'};
+
+let watchedJob = null;
+let promptedVersion = '';
+
+function isPending(job) {
+  return job?.status === 'queued' || job?.status === 'running';
+}
+
+function updateApproval(config) {
+  const { executor, jobs, release_version, version } = config;
+  if (jobs[0]?.status === 'maintenance') return '上次维护需要人工恢复，请先核实主机状态。';
+  if (isPending(jobs[0])) return '已有维护任务正在执行，请等待该任务结束。';
+  if (!executor) return '主机维护执行服务未连接，当前仅可检查版本。';
+  if (!config.available || config.check_error || executor.from !== version || executor.version !== release_version) {
+    return '安装更新前需由主机管理员核准版本和镜像摘要。';
+  }
+  return '';
+}
+
+function updateDialog() {
+  openModal('系统更新', '<div class="update-dialog" role="status" aria-live="polite"></div>');
+  return modalRoot.querySelector('.update-dialog');
+}
+
+function showUpdate(dialog, title, text, { busy = false, body = '', action, label, dismiss = '关闭' } = {}) {
+  if (!dialog?.isConnected) return;
+  dialog.innerHTML = `<h3>${escapeHtml(title)}</h3><p>${escapeHtml(text)}</p>
+    ${busy ? '<progress aria-label="正在处理"></progress>' : ''}${body}
+    <div class="form-actions"><button type="button" class="btn btn-secondary">${dismiss}</button>
+      ${action ? `<button type="button" class="btn btn-primary">${label}</button>` : ''}</div>`;
+  dialog.querySelector('.btn-secondary').onclick = closeModal;
+  if (action) dialog.querySelector('.btn-primary').onclick = action;
+}
+
+function showRelease(dialog, config) {
+  const { version, release_version, release_note, check_error, jobs } = config;
+  if (isPending(jobs[0]) && jobs[0].operation === 'upgrade') {
+    followMaintenance(jobs[0], dialog);
+    return;
+  }
+  if (check_error) {
+    showUpdate(dialog, '暂时无法确认新版本', check_error, { label:'重新检查', action:checkForUpdates });
+    return;
+  }
+  if (!config.available) {
+    showUpdate(dialog, '已是最新版本', '当前运行 v' + version + '，没有更高的稳定版本。');
+    return;
+  }
+  const reason = updateApproval(config);
+  const body = `${release_note ? `<pre>${escapeHtml(release_note)}</pre>` : ''}
+    <p class="update-note">${escapeHtml(reason || '安装前会备份数据并验证恢复。切换服务时会短暂中断，更新成功后页面将自动刷新。')}</p>`;
+  showUpdate(dialog, '发现新版本 v' + release_version, '当前版本 v' + version, {
+    body, dismiss: reason ? '关闭' : '稍后再说', label: '立即更新',
+    action: reason ? null : async () => {
+      showUpdate(dialog, '正在提交更新', '目标版本 v' + release_version, { busy:true });
+      try {
+        await submitMaintenance('upgrade', release_version, dialog);
+      } catch (error) {
+        showUpdate(dialog, '未能确认更新任务', error.message, { label:'重新检查', action:checkForUpdates });
+      }
+    }
+  });
+}
+
+async function checkForUpdates() {
+  const dialog = updateDialog();
+  showUpdate(dialog, '正在检查更新', '正在获取最新稳定版本和发布说明…', { busy:true });
+  try {
+    await api('/api/admin/system/check', { method:'POST' });
+    let config = await api('/api/admin/system');
+    // Another administrator or the worker may already be checking the same release.
+    for (let i = 0; config.check_error === '正在检查' && i < 10 && dialog.isConnected; i++) {
+      await new Promise(resolve => setTimeout(resolve, 1200));
+      config = await api('/api/admin/system');
+    }
+    renderMaintenance(config);
+    if (dialog.isConnected) showRelease(dialog, config);
+  } catch (error) {
+    showUpdate(dialog, '检查更新失败', error.message, { label:'重新检查', action:checkForUpdates });
+  }
+}
+
+async function submitMaintenance(operation, target, dialog) {
+  const { id } = await api('/api/admin/maintenance', { method:'POST', body:JSON.stringify({ operation, target }) });
+  const job = { id, operation, target, status:'queued', step:'等待主机开始执行' };
+  document.querySelectorAll('#maintenance [data-op]').forEach(button => { button.disabled = true; });
+  followMaintenance(job, dialog);
+}
+
+function followMaintenance(job, dialog) {
+  const upgrade = job.operation === 'upgrade';
+  const progress = (current, text) => showUpdate(watchedJob.dialog, '正在更新至 v' + job.target,
+    `任务 #${job.id} · ${text || current.step || taskStates[current.status]}`, { busy:true, dismiss:'后台运行' });
+  if (watchedJob?.id === job.id) {
+    if (dialog) {
+      watchedJob.dialog = dialog;
+      progress(job);
+    }
+    return;
+  }
+  const watch = { id:job.id, dialog };
+  watchedJob = watch;
+  if (dialog) progress(job);
+
+  async function poll() {
+    if (watchedJob !== watch) return;
+    let config;
+    try {
+      config = await api('/api/admin/system', { signal:AbortSignal.timeout(12000) });
+    } catch {
+      if (watchedJob !== watch) return;
+      if (upgrade) progress(job, '暂时无法连接服务，正在重试…');
+      setTimeout(poll, 4000);
+      return;
+    }
+    if (watchedJob !== watch) return;
+    renderMaintenance(config);
+    const current = config.jobs.find(item => String(item.id) === String(job.id) &&
+      item.operation === job.operation && item.target === job.target);
+    if (isPending(current)) {
+      if (upgrade) progress(current);
+      setTimeout(poll, 3000);
+      return;
+    }
+    if (upgrade && current?.status === 'completed') {
+      if (config.version !== job.target) {
+        progress(current, '等待新版本服务就绪…');
+        setTimeout(poll, 3000);
+        return;
+      }
+      showUpdate(watch.dialog, '更新成功', '已运行 v' + job.target + '，正在刷新页面…');
+      toastMessage('更新成功，正在刷新页面');
+      setTimeout(() => location.reload(), 900);
+      return;
+    }
+    watchedJob = null;
+    if (!upgrade) return;
+    const reason = current?.step || '无法确认更新结果，请检查维护记录。';
+    if (watch.dialog?.isConnected) showUpdate(watch.dialog, '更新' + (taskStates[current?.status] || '状态未知'), reason);
+    else toastMessage(reason);
+  }
+  setTimeout(poll, 1000);
+}
+
+function renderNotices(data) {
+  const summary = document.querySelector('#ops-summary');
+  const alerts = [];
+  if (data.metrics.errors) alerts.push(['mailboxes',data.metrics.errors+' 个母邮箱异常']);
+  if (data.metrics.source_errors) alerts.push(['api-provider',data.metrics.source_errors+' 个接入来源异常']);
+  if (data.update) alerts.push(['system','发现新版本 v'+data.update]);
+  if (data.maintenance) alerts.push(['system',taskNames[data.maintenance.operation]+' · '+taskStates[data.maintenance.status]]);
+  summary.innerHTML = alerts.map(([name,label]) => `<button class="btn btn-secondary" data-open="${name}">${escapeHtml(label)}</button>`).join('');
+  if (data.update && data.update !== promptedVersion && state.activeSection === 'overview' &&
+      !document.hidden && !modalRoot.children.length && !isPending(data.maintenance)) {
+    promptedVersion = data.update;
+    api('/api/admin/system').then(config => {
+      if (config.available && !config.check_error && state.activeSection === 'overview' && !modalRoot.children.length) {
+        showRelease(updateDialog(), config);
+      }
+    }).catch(() => {});
+  }
+  summary.onclick = event => {
+    const section = event.target.dataset.open;
+    if (!section) return;
+    activateAdminSection(section,{errors:true});
+    if (section==='mailboxes') {
+      document.querySelector('#account-search').value='';
+      const filter=document.querySelector('#account-status-filter');
+      filter.value='error';
+      filter.dispatchEvent(new Event('change'));
+    }
+  };
+}
+
+function renderMaintenance(config) {
+  const panel = document.querySelector('#maintenance');
+  if (!panel || state.activeSection !== 'system') return;
+  const {executor,jobs,available,release_version,version} = config;
+  const status = config.check_error || (available ? `可用版本 v${release_version}` : config.checked_at ? '未发现更高的稳定版本' : '尚未检查');
+  document.querySelector('#release-status').innerHTML = `<strong>${escapeHtml(status)}</strong><p class="muted">上次检查 ${formatDate(config.checked_at)}</p>
+    ${config.release_note ? `<pre class="api-help">${escapeHtml(config.release_note)}</pre>` : ''}`;
+  const active = jobs[0]?.status;
+  const pending = isPending(jobs[0]);
+  const approved = !updateApproval(config);
+  const targets = {backup:'',verify:'',upgrade:approved ? release_version : null,rollback:executor?.rollback};
+  const disabled = pending || active==='maintenance' || !executor;
+  panel.innerHTML = `<p>${!executor ? (pending ? '等待主机回报进度，服务切换期间可能暂时断开。' : '主机维护执行服务未连接，当前仅可检查版本。') : approved ?
+    `主机已批准 v${escapeHtml(release_version)} · ${escapeHtml(executor.platform)} · 提交 ${escapeHtml(executor.revision?.slice(0,10))}<br><code>${escapeHtml(executor.digest)}</code>` :
+    '执行服务在线。安装更新前需由主机管理员核准版本和镜像摘要。'}</p>
+    <div class="head-actions">${Object.entries(taskNames).map(([op,label]) =>
+      `<button type="button" data-op="${op}" class="btn btn-secondary" ${disabled || targets[op]==null ? 'disabled' : ''}>${label}${targets[op] ? ' v'+escapeHtml(targets[op]) : ''}</button>`).join('')}</div>
+    ${jobs.map(job => `<div class="task-record"><strong>#${job.id} ${taskNames[job.operation]} ${escapeHtml(job.target)} · ${taskStates[job.status]}</strong>
+      <small>${formatDate(job.updated_at)}</small><div>${escapeHtml(job.step)}</div>
+      ${job.details?.backup ? `<small>${escapeHtml(job.details.backup)} ${job.details.verified ? ' · 恢复演练通过' : ''}</small>` : ''}</div>`).join('')}`;
+  panel.onclick = async event => {
+    const op = event.target.dataset.op;
+    if (!op || disabled) return;
+    if (op === 'upgrade') return showRelease(updateDialog(), config);
+    const target = targets[op];
+    const impact = target ? `至 v${target}？切换时会短暂中断服务，失败时可能需要人工恢复。` : '？恢复演练只使用临时数据库。';
+    if (!confirm(`确认${taskNames[op]}${impact}`)) return;
+    event.target.disabled=true;
+    try {
+      await submitMaintenance(op, target);
+      toastMessage('维护任务已提交');
+    } catch (error) { event.target.disabled=false; toastMessage(error.message); }
+  };
+  if (pending && !watchedJob) followMaintenance(jobs[0]);
+}
+
+function openReconciliation() {
+  const options = state.data.accountOptions.map(row=>`<option value="${row.id}">${escapeHtml(row.email)}</option>`).join('');
+  openModal('邮件对账',`<form class="integration-form">
+    <label class="field">母邮箱<select name="accountId" required>${options}</select></label>
+    <label class="field">最近天数<input name="days" type="number" min="1" max="${state.data.mailRetentionDays}" value="${state.data.mailRetentionDays}" required></label>
+    <p class="muted">先按文件夹核对 UID，确认补收时会重新核对。仅本地存在的邮件会保留。</p>
+    <button class="btn btn-primary">开始核查</button>
+    </form><div id="batch-history" aria-live="polite"></div>`);
+  const form = modalRoot.querySelector('form');
+  const history = modalRoot.querySelector('#batch-history');
+  const statuses = {queued:'等待扫描',scanning:'正在扫描',ready:'待确认',requested:'等待补收',applying:'正在补收',completed:'补收完成',failed:'失败',undone:'已撤回'};
+  const path = '/api/admin/reconciliation';
+  let timer;
+  async function refresh() {
+    clearTimeout(timer);
+    if (!history.isConnected) return;
+    try {
+      const {batches} = await api(path);
+      history.innerHTML = batches.map(({id,email,status,days,report,created_at})=>`<div class="task-record">
+        <strong>#${id} ${escapeHtml(email)} · ${statuses[status]}</strong><small>${formatDate(created_at)} · ${days} 天</small>
+        ${(report.folders || []).map(f=>`<div>${escapeHtml(f.folder)} · 服务器 ${f.scanned}，缺少 ${f.missing}，仅本地 ${f.localOnly}
+          ${report.baseline ? `<br>新增 ${f.added}，去重 ${f.duplicates}，未匹配 ${f.unmatched}，跳过 ${f.skipped}` : ''}</div>`).join('')}
+        ${report.error ? `<p>${escapeHtml(report.error)}</p>` : ''}
+        ${status==='ready' ? `<button class="btn btn-primary" data-action="${id}/apply">确认补收</button>` :
+        ['completed','failed'].includes(status) ? `<button class="btn btn-secondary" data-action="${id}/undo">撤回本批归属</button>` :
+        status==='undone' ? `已解除 ${report.detached} 封邮件的归属` : ''}</div>`).join('') || '<p>暂无对账记录</p>';
+      if (batches.some(b=>['queued','scanning','requested','applying'].includes(b.status))) timer=setTimeout(refresh,4000);
+    } catch (error) { toastMessage(error.message); }
+  }
+  async function submit(action, body) {
+    try {
+      await api(path+action,{method:'POST',body:JSON.stringify(body)});
+      await refresh();
+    } catch (error) { toastMessage(error.message); }
+  }
+  form.onsubmit = event => {
+    event.preventDefault();
+    submit('',{accountId:form.elements.accountId.value,days:Number(form.elements.days.value)});
+  };
+  history.onclick = event => {
+    const action=event.target.dataset.action;
+    if (action && (!action.endsWith('undo') || confirm('只撤回该批新增邮件的归属，已人工核实的邮件不受影响。确认撤回？'))) submit('/'+action,{});
+  };
+  refresh();
+}
+
+function bindBulk(table, key, rows) {
+  const container = table.closest('.management-card');
+  const controls = container.querySelector('.bulk-controls');
+  controls.hidden = true;
+  if (!rows.length) return;
+  const header = table.querySelector('th');
+  header.insertAdjacentHTML('afterbegin', '<input type="checkbox" aria-label="选择本页全部"> ');
+  const all = header.querySelector('input');
+  const boxes = Array.from(table.querySelectorAll('tbody tr'), (row, i) => {
+    const cell = row.cells[0];
+    const address = rows[i].address || rows[i].email;
+    const box = document.createElement('input');
+    box.type = 'checkbox';
+    box.value = rows[i].id;
+    box.setAttribute('aria-label', '选择 ' + address);
+    const copy = document.createElement('button');
+    copy.className = 'address-copy';
+    copy.textContent = '复制';
+    copy.onclick = () => navigator.clipboard.writeText(address).then(() => toastMessage('已复制邮箱地址'));
+    const name = cell.querySelector('strong');
+    if (name) name.after(copy);
+    cell.prepend(box);
+    return box;
+  });
+  const selection = () => boxes.filter(box => box.checked).map(box => Number(box.value));
+  table.onchange = event => {
+    if (event.target === all) boxes.forEach(box => { box.checked = all.checked; });
+    const count = selection().length;
+    controls.hidden = !count;
+    all.checked = count === boxes.length;
+    all.indeterminate = count > 0 && !all.checked;
+    controls.querySelector('span').textContent = `已选 ${count} 项`;
+  };
+  controls.onclick = async event => {
+    const button = event.target.closest('button');
+    if (!button) return;
+    const ids = selection();
+    const enabled = button.dataset.enabled === 'true';
+    if (!confirm(`确认${enabled ? '启用' : '停用'}本页选中的 ${ids.length} 个${key === 'aliases' ? '子邮箱' : '母邮箱'}？`)) return;
+    try {
+      const result = await api('/api/admin/bulk/' + key, { method:'POST',body:JSON.stringify({ids,enabled}) });
+      await loadState();
+      toastMessage(`已更新 ${result.count} 项` + (result.missing.length ? `，未找到编号 ${result.missing.join('、')}` : ''));
+    } catch (error) { toastMessage(error.message); }
+  };
+}
+
+async function reviewUnmatched(row) {
+  const { recipients } = await api('/api/admin/unmatched/' + row.id);
+  const account = state.data.accountOptions.find(item => String(item.id) === String(row.mail_account_id));
+  openModal('核实收件地址', `<form class="integration-form"><p>${escapeHtml(account?.email)} · ${escapeHtml(row.subject)}</p>
+    <div class="api-help">${escapeHtml(recipients || row.recipient_headers || '未保留收件地址，请先核实原信')}</div>
+    <label class="field">同一母邮箱下的子邮箱地址<input type="email" name="address" required></label>
+    <p class="danger-text">确认后该子邮箱的授权用户将能读取此邮件，请先核实原始收件人。</p>
+    <button class="btn btn-primary">确认归属</button></form>`);
+  modalRoot.querySelector('form').onsubmit = async event => {
+    event.preventDefault();
+    const address = new FormData(event.currentTarget).get('address');
+    if (!confirm('确认将这封邮件分配给 ' + address + '？')) return;
+    try {
+      await api(`/api/admin/unmatched/${row.id}/assign`,{method:'POST',body:JSON.stringify({address})});
+      closeModal();
+      await loadState();
+      toastMessage('已更新归属');
+    } catch (error) { toastMessage(error.message); }
+  };
+}
+
+async function inspectHistory(before = '') {
+  const params = new URLSearchParams({ before, account: inbox.accountId });
+  const report = await api('/api/admin/mail-review?' + params);
+  const records = report.flags.map(row => `<p>邮件 #${row.id} · 子邮箱 #${row.aliasId} · ${formatDate(row.receivedAt)}<br>
+    ${escapeHtml(row.reason)} <button class="btn btn-secondary" data-review="${row.id}">核对详情</button></p>`).join('');
+  openModal('收件归属核查', `<p>本页核查 ${report.scanned} 封，${report.flags.length} 封需确认。旧邮件可能缺少转发头，请核对原信，系统不会自动改绑。</p>
+    ${records}${report.next ? '<button class="btn btn-secondary" data-next>继续核查</button>' : '<p class="muted">已到最后一页</p>'}`);
+  const next = modalRoot.querySelector('[data-next]');
+  if (next) next.onclick = () => inspectHistory(report.next).catch(error => toastMessage(error.message));
+  modalRoot.querySelectorAll('[data-review]').forEach((button, i) => button.onclick = async () => {
+    const { id, aliasId } = report.flags[i];
+    try {
+      const { message } = await api('/api/admin/messages/' + id);
+      openModal('邮件 #' + id, `<p>当前归属 · ${escapeHtml(message.mailbox)}</p><p>留存收件人 · ${escapeHtml(message.recipients || '未知')}</p>
+        <p>${escapeHtml(message.subject)}</p><div class="form-actions">
+        <button class="btn btn-secondary" data-return>返回</button>
+        <button class="btn btn-danger" data-isolate>隔离邮件</button></div>`);
+      const back = () => inspectHistory(before).catch(error => toastMessage(error.message));
+      modalRoot.querySelector('[data-return]').onclick = back;
+      modalRoot.querySelector('[data-isolate]').onclick = async () => {
+        if (!confirm('确认撤销这封邮件的公开访问并移到未匹配邮件？')) return;
+        try {
+          await api('/api/admin/messages/' + id + '/quarantine', { method:'POST',body:JSON.stringify({aliasId}) });
+          await loadState();
+          await back();
+        } catch (error) { toastMessage(error.message); }
+      };
+    } catch (error) { toastMessage(error.message); }
+  });
+}

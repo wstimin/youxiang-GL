@@ -124,6 +124,8 @@ async function cleanExpired() {
   const mailRetentionDays = Math.max(1, Math.min(30, Number(process.env.MAIL_RETENTION_DAYS || 7)));
   const unmatchedRetentionDays = Math.max(1, Math.min(365, Number(process.env.UNMATCHED_RETENTION_DAYS || 14)));
   const auditRetentionDays = Math.max(7, Math.min(3650, Number(process.env.AUDIT_RETENTION_DAYS || 90)));
+  await pool.query("DELETE FROM mail_reconciliation WHERE status IN ('completed','failed','undone','ready') AND updated_at < NOW()-interval '90 days'");
+  await pool.query('DELETE FROM oauth_requests WHERE expires_at<NOW()');
   await pool.query('DELETE FROM sessions WHERE expires_at < NOW()');
   await pool.query('DELETE FROM login_challenges WHERE expires_at < NOW()');
   await pool.query('DELETE FROM alias_export_batches WHERE expires_at < NOW()');
@@ -138,6 +140,8 @@ async function cleanExpired() {
        OR (mail_expires_at IS NULL AND received_at < NOW() - ($1::text || ' days')::interval)`,
     [String(mailRetentionDays)]
   );
+  await pool.query(`UPDATE mail_messages SET code_encrypted = NULL, code_masked = NULL
+    WHERE code_expires_at <= NOW() AND code_encrypted IS NOT NULL`);
   await pool.query('DELETE FROM mail_messages WHERE mail_expires_at < NOW()');
   await pool.query(
     "DELETE FROM unmatched_messages WHERE created_at < NOW() - ($1::text || ' days')::interval",
@@ -159,7 +163,23 @@ async function updateRuntimeStatus(service, status, detail = '') {
   );
 }
 
+async function transaction(work) {
+  const db = await pool.connect();
+  try {
+    await db.query('BEGIN');
+    const result = await work(db);
+    await db.query('COMMIT');
+    return result;
+  } catch (error) {
+    await db.query('ROLLBACK');
+    throw error;
+  } finally {
+    db.release();
+  }
+}
+
 module.exports = {
+  transaction,
   pool,
   initDatabase,
   randomToken,

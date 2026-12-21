@@ -302,6 +302,7 @@ INSERT INTO mail_message_locations(mail_message_id, mail_folder_id, uid, uid_val
 SELECT mm.id, mf.id, mm.uid, mm.uid_validity
 FROM mail_messages mm
 JOIN mail_folders mf ON mf.mail_account_id = mm.mail_account_id AND mf.path = 'INBOX'
+WHERE 'INBOX' = ANY(mm.mailbox_paths) AND NOT EXISTS (SELECT 1 FROM mail_message_locations l WHERE l.mail_message_id = mm.id)
 ON CONFLICT (mail_folder_id, uid_validity, uid) DO NOTHING;
 
 CREATE INDEX IF NOT EXISTS mail_message_locations_message_idx
@@ -341,3 +342,96 @@ CREATE TABLE IF NOT EXISTS runtime_status (
   heartbeat_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+ALTER TABLE mail_accounts ADD COLUMN IF NOT EXISTS backfill_days INTEGER;
+ALTER TABLE aliases ADD COLUMN IF NOT EXISTS key_version INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE aliases ADD COLUMN IF NOT EXISTS bound_since TIMESTAMPTZ;
+ALTER TABLE alias_export_batches ADD COLUMN IF NOT EXISTS key_versions INTEGER[];
+ALTER TABLE mail_messages ADD COLUMN IF NOT EXISTS truncated BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE mail_messages ADD COLUMN IF NOT EXISTS assignment_locked BOOLEAN NOT NULL DEFAULT FALSE;
+
+CREATE TABLE IF NOT EXISTS api_modules (
+  kind TEXT PRIMARY KEY CHECK (kind IN ('query','manage','provider')),
+  enabled BOOLEAN NOT NULL DEFAULT FALSE
+);
+INSERT INTO api_modules(kind) VALUES ('query'), ('manage'), ('provider') ON CONFLICT DO NOTHING;
+
+CREATE TABLE IF NOT EXISTS api_keys (
+  id BIGSERIAL PRIMARY KEY,
+  kind TEXT NOT NULL REFERENCES api_modules(kind) CHECK (kind <> 'provider'),
+  name TEXT NOT NULL,
+  token_digest TEXT UNIQUE NOT NULL,
+  hint TEXT NOT NULL,
+  scope BIGINT[] NOT NULL,
+  permissions TEXT[] NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  expires_at TIMESTAMPTZ NOT NULL,
+  last_used_at TIMESTAMPTZ,
+  minute TIMESTAMPTZ,
+  requests INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS api_sources (
+  id BIGSERIAL PRIMARY KEY,
+  name TEXT NOT NULL,
+  account_id BIGINT NOT NULL REFERENCES mail_accounts(id) ON DELETE CASCADE,
+  endpoint TEXT NOT NULL,
+  secret_encrypted TEXT NOT NULL,
+  minutes INTEGER NOT NULL CHECK (minutes BETWEEN 1 AND 1440),
+  last_uid BIGINT NOT NULL DEFAULT 0,
+  next_sync TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  last_used_at TIMESTAMPTZ,
+  last_error TEXT,
+  UNIQUE (account_id, endpoint)
+);
+CREATE INDEX IF NOT EXISTS audit_logs_actor_recent ON audit_logs(actor, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS system_settings (
+  singleton BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (singleton),
+  poll_seconds INTEGER,
+  refresh_seconds INTEGER,
+  checked_at TIMESTAMPTZ,
+  release_version TEXT,
+  release_note TEXT,
+  check_error TEXT
+);
+INSERT INTO system_settings(singleton) VALUES (TRUE) ON CONFLICT DO NOTHING;
+
+ALTER TABLE mail_accounts ADD COLUMN IF NOT EXISTS account_label TEXT NOT NULL DEFAULT '';
+ALTER TABLE mail_accounts ADD COLUMN IF NOT EXISTS pending_auth BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE mail_accounts ADD COLUMN IF NOT EXISTS oauth_refresh TEXT;
+ALTER TABLE mail_accounts ADD COLUMN IF NOT EXISTS oauth_access TEXT;
+ALTER TABLE mail_accounts ADD COLUMN IF NOT EXISTS oauth_expires TIMESTAMPTZ;
+ALTER TABLE mail_accounts ADD COLUMN IF NOT EXISTS last_checked_at TIMESTAMPTZ;
+ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS allowed_emails TEXT[] NOT NULL DEFAULT '{}';
+ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS retention_days INTEGER;
+ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS schema_version INTEGER NOT NULL DEFAULT 1;
+
+ALTER TABLE api_sources ADD COLUMN IF NOT EXISTS oauth_access TEXT;
+ALTER TABLE api_sources ADD COLUMN IF NOT EXISTS oauth_expires TIMESTAMPTZ;
+ALTER TABLE api_sources ADD COLUMN IF NOT EXISTS graph_cursor TEXT;
+CREATE TABLE IF NOT EXISTS oauth_requests (
+  state_hash TEXT PRIMARY KEY, session_hash TEXT NOT NULL REFERENCES sessions(id_hash) ON DELETE CASCADE,
+  email TEXT NOT NULL, verifier TEXT NOT NULL, kind TEXT NOT NULL, account_id BIGINT REFERENCES mail_accounts(id) ON DELETE CASCADE, expires_at TIMESTAMPTZ NOT NULL
+);
+CREATE TABLE IF NOT EXISTS mail_reconciliation (
+  id BIGSERIAL PRIMARY KEY, account_id BIGINT NOT NULL REFERENCES mail_accounts(id) ON DELETE CASCADE,
+  admin_id BIGINT NOT NULL REFERENCES users(id), days INTEGER NOT NULL CHECK(days BETWEEN 1 AND 30),
+  status TEXT NOT NULL DEFAULT 'queued', report JSONB NOT NULL DEFAULT '{}',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS one_reconciliation ON mail_reconciliation(account_id)
+  WHERE status IN ('queued','scanning','requested','applying');
+CREATE TABLE IF NOT EXISTS reconciliation_items (
+  batch_id BIGINT NOT NULL REFERENCES mail_reconciliation(id) ON DELETE CASCADE,
+  message_id BIGINT NOT NULL REFERENCES mail_messages(id) ON DELETE CASCADE,
+  alias_id BIGINT, PRIMARY KEY(batch_id,message_id)
+);
+CREATE TABLE IF NOT EXISTS maintenance_jobs (
+  id BIGSERIAL PRIMARY KEY, admin_id BIGINT REFERENCES users(id),
+  operation TEXT NOT NULL CHECK(operation IN ('backup','verify','upgrade','rollback')),
+  target TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'queued',
+  step TEXT NOT NULL DEFAULT '已排队', details JSONB NOT NULL DEFAULT '{}',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS maintenance_singleton ON maintenance_jobs((TRUE))
+ WHERE status IN ('queued','running','maintenance');
