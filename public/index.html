@@ -7,7 +7,7 @@
   <title>mail查询</title>
   <link rel="icon" type="image/svg+xml" href="/assets/public-mail-favicon.svg?v=20260815-2">
   <link rel="stylesheet" href="/assets/theme.css?v=20261221-1">
-  <link rel="stylesheet" href="/assets/styles.css?v=20261221-8">
+  <link rel="stylesheet" href="/assets/styles.css?v=120-3">
 </head>
 <body class="public-shell public-app-open">
   <main class="public-main">
@@ -22,6 +22,7 @@
         </div>
         <div class="header-actions">
           <span id="refresh-countdown" hidden></span>
+          <!-- mail-purchase -->
           <button id="refresh-current-view" aria-label="立即刷新" class="btn btn-primary btn-sm" type="button"><i data-lucide="refresh-cw" class="icon"></i><span>刷新</span></button>
         </div>
         <div class="sr-only" aria-live="polite">
@@ -63,7 +64,12 @@
               </div>
               <div class="form-group field mail-keyword-field">
                 <div class="mail-keyword-heading"><label for="mail-search">关键词（可选）</label>
-                  <select id="mail-search-scope" aria-label="搜索范围" hidden><option value="">摘要</option><option value="1">全文 · 1 天</option><option value="7">全文 · 7 天</option><option value="30">全文 · 保留期</option></select>
+                  <select id="mail-search-scope" aria-label="收件时间" hidden>
+                    <option value="">全部时间</option>
+                    <option value="1">近 1 天</option>
+                    <option value="3">近 3 天</option>
+                    <option value="7">近 7 天</option>
+                  </select>
                 </div>
                 <div class="public-search design-search"><i data-lucide="search" class="icon"></i><input id="mail-search" type="search" maxlength="120" autocomplete="off" placeholder="验证码 / code / OTP"><button id="clear-mail-search" class="hidden" type="button" title="清除搜索" aria-label="清除搜索"><i data-lucide="x"></i></button></div>
               </div>
@@ -149,14 +155,14 @@
             <div class="form-group field">
               <label for="batch-inbox-tokens">邮箱 / 密钥列表（每行一个）</label>
               <textarea id="batch-inbox-tokens" name="tokens" rows="7" autocomplete="off" spellcheck="false" required placeholder="每行粘贴一个 cv_ 查询密钥或邮箱--密钥"></textarea>
-              <div class="field-tools batch-field-tools"><small><span id="batch-inbox-count">0</span> 个密钥，每批 50 个</small><small>查看保留期内的邮件</small></div>
+              <div class="field-tools batch-field-tools"><small><span id="batch-inbox-count">0</span> 个密钥，每批 50 个</small><small>按邮箱分组查看</small></div>
             </div>
             <p id="batch-inbox-error" class="message" role="alert"></p>
             <button class="btn btn-primary" type="submit"><i data-lucide="search" class="icon"></i><span>批量查询邮件</span></button>
           </form>
           <div id="batch-inbox-placeholder" class="public-tool-placeholder card compact-placeholder"><span class="public-placeholder-icon public-symbol-icon" aria-hidden="true">📬</span><strong>邮箱会按地址分组</strong><span>导入后可从邮箱列表进入完整收件箱并查看邮件正文。</span></div>
           <section id="batch-inbox-result" class="batch-inbox-result card hidden" aria-live="polite">
-            <div class="batch-inbox-toolbar"><div id="batch-inbox-summary" class="batch-inbox-summary"></div><div class="batch-inbox-search"><i data-lucide="search" class="icon"></i><input id="batch-inbox-search" type="search" maxlength="120" autocomplete="off" placeholder="搜索发件人、主题或正文前 320 字"><button id="clear-batch-inbox-search" class="hidden" type="button" title="清除搜索" aria-label="清除搜索"><i data-lucide="x"></i></button></div><div class="batch-inbox-actions"><button id="refresh-batch-inbox" class="btn btn-ghost btn-sm btn-icon" type="button" title="刷新全部邮箱" aria-label="刷新全部邮箱"><i data-lucide="refresh-cw" class="icon"></i></button><button id="reimport-batch-inbox" class="btn btn-ghost btn-sm" type="button"><i data-lucide="key-round" class="icon"></i><span>重新导入</span></button></div></div>
+            <div class="batch-inbox-toolbar"><div id="batch-inbox-summary" class="batch-inbox-summary"></div><div class="batch-inbox-search"><i data-lucide="search" class="icon"></i><input id="batch-inbox-search" type="search" maxlength="120" autocomplete="off" placeholder="搜索邮件"><button id="clear-batch-inbox-search" class="hidden" type="button" title="清除搜索" aria-label="清除搜索"><i data-lucide="x"></i></button></div><div class="batch-inbox-actions"><button id="refresh-batch-inbox" class="btn btn-ghost btn-sm btn-icon" type="button" title="刷新全部邮箱" aria-label="刷新全部邮箱"><i data-lucide="refresh-cw" class="icon"></i></button><button id="reimport-batch-inbox" class="btn btn-ghost btn-sm" type="button"><i data-lucide="key-round" class="icon"></i><span>重新导入</span></button></div></div>
             <p id="batch-inbox-status" class="public-list-status sr-only" role="status"></p>
             <div id="batch-inbox-workspace" class="batch-inbox-workspace">
               <aside class="batch-inbox-pane batch-inbox-mailbox-pane"><header class="batch-inbox-pane-head"><div><strong>邮箱列表</strong></div></header><div id="batch-inbox-mailboxes" class="batch-inbox-mailboxes"></div></aside>
@@ -173,27 +179,41 @@
         <header class="public-tool-head"><h1 id="totp-title">2FA 动态码</h1></header>
         <div class="public-totp-layout design-card-stack">
           <form id="totp-query-form" class="public-tool-form card">
-            <div class="card-title">添加 2FA 账号</div>
-            <p class="muted">提交后密钥会加密保存在服务器，管理员可查看原始密钥。如需删除，请联系管理员。</p>
+            <div class="card-title">2FA 动态码查询</div>
             <div class="form-row totp-form-row">
-              <div class="form-group field totp-issuer-field"><label for="totp-issuer">服务名称</label><input id="totp-issuer" maxlength="120" placeholder="Google / GitHub / Discord"></div>
-              <div class="form-group field totp-account-field"><label for="totp-account-name">账号</label><input id="totp-account-name" maxlength="160" placeholder="邮箱或用户名"></div>
-              <div class="form-group field totp-secret-field"><label for="totp-secret">密钥 (Secret)</label><textarea id="totp-secret" name="secret" rows="1" maxlength="4096" autocomplete="off" spellcheck="false" required placeholder="Base32 密钥或 otpauth 地址"></textarea><div class="field-tools"><input id="totp-qr-file" class="sr-only" type="file" accept="image/png,image/jpeg,image/webp"><button id="totp-qr-upload" class="btn btn-ghost btn-sm" type="button"><i data-lucide="scan-qr-code" class="icon"></i><span>识别二维码</span></button><small>图片不会上传</small></div></div>
-              <div class="form-group form-submit"><button class="btn btn-primary" type="submit"><i data-lucide="plus" class="icon"></i><span>保存并生成动态码</span></button></div>
+              <div class="form-group field totp-secret-field"><label for="totp-secret">2FA 密钥</label><textarea id="totp-secret" rows="1" maxlength="4096" autocomplete="off" spellcheck="false" required placeholder="Base32 密钥或 otpauth 地址"></textarea><div class="field-tools"><input id="totp-qr-file" class="sr-only" type="file" accept="image/png,image/jpeg,image/webp"><button id="totp-qr-upload" class="btn btn-ghost btn-sm" type="button"><i data-lucide="scan-qr-code" class="icon"></i><span>识别二维码</span></button><small>图片不会上传</small></div></div>
+              <div class="form-group form-submit">
+                <button class="btn btn-primary" type="submit" value="query"><i data-lucide="search" class="icon"></i><span>查询动态码</span></button>
+                <button id="totp-save" class="btn btn-secondary" type="button" aria-haspopup="dialog" aria-controls="totp-save-dialog"><i data-lucide="save" class="icon"></i><span>保存 2FA</span></button>
+              </div>
             </div>
             <p id="totp-query-error" class="message" role="alert"></p>
           </form>
           <div class="card totp-output-card">
             <div class="card-title">我的 2FA 验证码</div>
-            <div id="totp-placeholder" class="public-tool-placeholder compact-placeholder"><span class="public-placeholder-icon public-symbol-icon" aria-hidden="true">🔐</span><strong>暂时没有 2FA 账号</strong><span>添加账号后，动态验证码会以卡片形式持续刷新。</span></div>
+            <div id="totp-placeholder" class="public-tool-placeholder compact-placeholder"><span class="public-placeholder-icon public-symbol-icon" aria-hidden="true">🔐</span><strong>等待查询</strong><span>输入密钥或识别二维码后，点击「查询动态码」。</span></div>
             <div id="totp-result" class="public-tool-result hidden" aria-live="polite"></div>
           </div>
         </div>
       </section>
     </section>
   </main>
+  <dialog id="totp-save-dialog" aria-labelledby="totp-save-title" aria-describedby="totp-save-note">
+    <form id="totp-save-form" autocomplete="off">
+      <h2 id="totp-save-title" class="card-title">保存 2FA</h2>
+      <div class="field"><label for="totp-issuer">服务名称（可选）</label><input id="totp-issuer" maxlength="120" placeholder="例如 GitHub"></div>
+      <div class="field"><label for="totp-account-name">账号（可选）</label><input id="totp-account-name" maxlength="160" placeholder="邮箱或用户名"></div>
+      <small id="totp-save-note" class="muted">保存到服务器后，管理员可查看原始密钥。</small>
+      <p id="totp-save-error" class="message" role="alert"></p>
+      <div class="totp-save-actions">
+        <button class="btn btn-ghost" type="button" id="totp-save-cancel">取消</button>
+        <button class="btn btn-primary" type="submit">确认保存</button>
+      </div>
+    </form>
+  </dialog>
   <div id="toast" class="toast hidden" role="status"></div>
   <script src="/assets/vendor/lucide.js?v=20260809-7"></script>
-  <script src="/assets/query.js?v=20261221-8"></script>
+  <script src="/assets/totp-tools.js?v=120-2"></script>
+  <script src="/assets/query.js?v=120-3"></script>
 </body>
 </html>

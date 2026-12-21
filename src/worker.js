@@ -88,13 +88,17 @@ function mergeMailboxPaths(tableName) {
 }
 
 async function processMessage(account, folder, message, aliases, uidValidity) {
-  if (!message.source?.length) throw new Error('邮件内容未返回，将重试');
-  const parsed = await simpleParser(message.source, {
+  const mapped=message.mapped;
+  if (!mapped && !message.source?.length) throw new Error('邮件内容未返回，将重试');
+  const parsed = mapped ? {
+    messageId:'custom:'+uidValidity+':'+mapped.hash, from:{text:mapped.from},
+    subject:mapped.subject, text:mapped.body
+  } : await simpleParser(message.source, {
     skipHtmlToText: true,
     skipTextToHtml: true,
     maxHtmlLengthToParse: 200000
   });
-  const addresses = recipientAddresses(headerText(message.source));
+  const addresses = mapped ? new Set([mapped.to]) : recipientAddresses(headerText(message.source));
   const candidate = findAlias(addresses, aliases);
   const messageKey = String(parsed.messageId || `source:${crypto.createHash('sha256').update(message.source).digest('hex')}`);
   const receivedAt = message.internalDate || parsed.date || new Date();
@@ -103,13 +107,13 @@ async function processMessage(account, folder, message, aliases, uidValidity) {
   const recipients = [...addresses].join(', ').slice(0, 2000);
   const subject = String(parsed.subject || '').slice(0, 500);
   const text = extractBodyText(parsed.text, parsed.html);
-  const truncated = message.size > message.source.length || text.length > maxBodyChars;
+  const truncated = (mapped ? message.truncated : message.size > message.source.length) || text.length > maxBodyChars;
   const bodyText = text.slice(0, maxBodyChars);
   const expiresAt = new Date(receivedAt.getTime() + codeTtlMinutes * 60 * 1000);
   const mailExpiresAt = new Date(receivedAt.getTime() + mailRetentionDays * 24 * 60 * 60 * 1000);
 
   if (mailExpiresAt <= new Date()) return;
-  const extracted = expiresAt > new Date() ? extractCode(subject, bodyText, '') : null;
+  const extracted = expiresAt <= new Date() ? null : mapped?.code ? {code:mapped.code,confidence:100} : extractCode(subject, bodyText, '');
 
   return transaction(async db => {
     if (alias) {
@@ -409,7 +413,7 @@ async function processImportQueue(synchronize = syncAccount) {
 async function processAccountQueue(pollSeconds) {
   const result = await pool.query(
     `SELECT * FROM mail_accounts
-     WHERE enabled = TRUE AND NOT pending_auth
+     WHERE enabled = TRUE AND NOT pending_auth AND provider <> 'api'
        AND NOT EXISTS (SELECT 1 FROM mail_import_items i WHERE i.mail_account_id = mail_accounts.id
          AND i.status IN ('waiting', 'retry_wait', 'validating', 'syncing'))
        AND (next_retry_at IS NULL OR next_retry_at <= NOW())

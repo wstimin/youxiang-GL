@@ -1,0 +1,26 @@
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; min-height: 100dvh; background: var(--design-canvas); display: grid; place-items: center; padding: 20px; font: 14px/1.65 system-ui,"Microsoft YaHei",sans-serif; color: var(--design-text); }
+main { width: min(100%, 510px); background: white; padding: clamp(20px,5vw,36px); border: 1px solid var(--design-border); border-radius: 20px; box-shadow: var(--design-shadow); }
+header, footer { display: flex; align-items: center; gap: 12px; }
+strong { font-size: 22px; letter-spacing: -.6px; }
+header span { margin-left: auto; background: var(--design-primary-soft); color: var(--design-primary-dark); padding: 4px 12px; font-size: 13px; border-radius: 16px; }
+ol { margin: 28px 0; padding: 0; list-style: none; display: flex; gap: 6px; font-size: 13px; }
+li { flex: 1; text-align: center; color: var(--design-muted); padding-bottom: 9px; border-bottom: 3px solid var(--design-border); }
+li[aria-current] { font-weight: 650; color: var(--design-primary-dark); border-color: var(--design-primary); }
+h1 { font-size: 22px; margin: 0; }
+p { margin: 6px 0 16px; font-size: 13px; color: var(--design-secondary); }
+dl { display: grid; grid-template-columns: 1fr auto; gap: 18px; padding: 18px; border-radius: 12px; background: var(--design-bg-soft); }
+dd { margin: 0; color: var(--design-secondary); }
+dd.ready { color: #107a45; }
+label { display: grid; gap: 5px; font-weight: 600; font-size: 13px; margin-top: 14px; }
+input,button,.primary { padding: 10px 14px; border-radius: 10px; border: 1px solid var(--design-border); color: inherit; background: white; font: inherit; }
+input { width: 100%; min-width: 0; font-weight: 400; font-size: 16px; }
+input:read-only { background: var(--design-bg); }
+:focus-visible { outline: 3px solid var(--design-primary-soft); border-color: var(--design-primary); }
+button,.primary { cursor: pointer; font-weight: 600; }
+button:disabled { cursor: default; opacity: .55; }
+.primary { flex: 1; display: block; background: var(--design-action); text-align: center; color: white; border: 0; text-decoration: none; }
+#retry { padding: 4px 0; color: var(--design-primary-dark); border: 0; font-size: 13px; }
+[role=alert]:not(:empty) { color: #aa4600; margin-top: 12px; font-size: 13px; }
+footer { margin-top: 22px; }

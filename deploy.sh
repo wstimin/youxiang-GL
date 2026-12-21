@@ -85,11 +85,16 @@ download_runtime_files() {
   curl -fsSL "${RAW_BASE}/${COMPOSE_FILE}" -o "$staging/$COMPOSE_FILE"
   curl -fsSL "${RAW_BASE}/Caddyfile" -o "$staging/Caddyfile"
   curl -fsSL "${RAW_BASE}/scripts/backup.sh" -o "$staging/backup.sh"
+  for file in maintenance.cjs install-maintenance.sh codemail-maintenance.service codemail-maintenance.timer; do
+    curl -fsSL "${RAW_BASE}/scripts/$file" -o "$staging/$file"
+    test -s "$staging/$file"
+  done
+  sh -n "$staging/install-maintenance.sh"
   sh -n "$staging/backup.sh"
   for file in "$COMPOSE_FILE" Caddyfile backup.sh; do
     test -s "$staging/$file"
   done
-  for file in "$COMPOSE_FILE" Caddyfile backup.sh; do
+  for file in "$COMPOSE_FILE" Caddyfile backup.sh maintenance.cjs install-maintenance.sh codemail-maintenance.service codemail-maintenance.timer; do
     mv "$staging/$file" "${INSTALL_DIR}/$file"
   done
   rmdir "$staging"
@@ -221,6 +226,9 @@ main() {
   download_runtime_files
   create_environment
   deploy
+  if ! (cd "$INSTALL_DIR" && sh ./install-maintenance.sh linux); then
+    say "Warning: 后台更新服务未连接，请检查 systemd、Node.js 和 Docker Compose 后在安装目录执行 sh ./install-maintenance.sh linux。"
+  fi
   say ""
   say "Deployment complete."
   say "Public page: https://$(sed -n 's/^DOMAIN=//p' "${INSTALL_DIR}/.env")/"

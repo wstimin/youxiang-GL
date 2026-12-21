@@ -1,4 +1,5 @@
 node_modules/
+dist/
 .env
 .env.maintenance
 recovery-config/
@@ -6,6 +7,7 @@ backups/
 approved-release.json
 npm-debug.log*
 data/
+.codex-*.png
 *.log
 *.zip
 *.tar.gz

@@ -24,12 +24,14 @@ async function loadOperations(name) {
   }
   const config = await api('/api/admin/system');
   section.innerHTML = `<div class="section-head"><div><h2>系统设置</h2><p>当前版本 v${escapeHtml(config.version)} · ${escapeHtml(config.revision?.slice(0, 10) || '本地构建')}</p></div></div>
-    <div class="card"><div class="card-header"><h3>收信与刷新</h3></div>
+    <div class="card"><div class="card-header"><h3>收信与前台设置</h3></div>
       <form class="form-grid ops-panel">
         <label class="field">母邮箱轮询间隔（秒）<input type="number" name="poll" min="5" max="300" required value="${config.poll}"></label>
         <label class="field">前台单邮箱刷新间隔（秒）<input type="number" name="refresh" min="30" max="300" required value="${config.refresh}"></label>
         <label class="field">邮件保留天数<input type="number" name="retention" min="1" max="30" required value="${config.retention}"></label>
-        <p class="muted">下一轮收信生效。已有邮件仍按原到期时间清理。</p>
+        <label class="field">邮箱购买地址（可选）<input type="url" name="purchaseUrl" maxlength="2048" placeholder="https://shop.example.com" value="${escapeHtml(config.purchaseUrl)}">
+          <small class="muted">填写后前台显示「邮箱购买」，清空并保存即可隐藏。</small></label>
+        <p class="muted">收信设置下轮生效，已有邮件按原到期时间清理。</p>
         <button class="btn btn-primary">保存设置</button>
       </form></div>
     <div class="card"><div class="card-header"><h3>系统更新</h3><button type="button" class="btn btn-secondary">检查更新</button></div>
@@ -41,7 +43,7 @@ async function loadOperations(name) {
     event.preventDefault();
     const form = new FormData(event.currentTarget);
     try {
-      await api('/api/admin/system', {method:'PATCH',body:JSON.stringify({poll:Number(form.get('poll')),refresh:Number(form.get('refresh')),retention:Number(form.get('retention'))})});
+      await api('/api/admin/system', {method:'PATCH',body:JSON.stringify({poll:Number(form.get('poll')),refresh:Number(form.get('refresh')),retention:Number(form.get('retention')),purchaseUrl:form.get('purchaseUrl')})});
       await loadState();
       toastMessage('设置已保存');
     } catch (error) { toastMessage(error.message); }
@@ -65,7 +67,7 @@ function updateApproval(config) {
   if (isPending(jobs[0])) return '已有维护任务正在执行，请等待该任务结束。';
   if (!executor) return '主机维护执行服务未连接，当前仅可检查版本。';
   if (!config.available || config.check_error || executor.from !== version || executor.version !== release_version) {
-    return '安装更新前需由主机管理员核准版本和镜像摘要。';
+    return executor.automatic ? '主机正在核对正式版本、平台和镜像摘要，请稍后重试。' : '安装更新前需由主机管理员核准版本和镜像摘要。';
   }
   return '';
 }
@@ -85,7 +87,7 @@ function showUpdate(dialog, title, text, { busy = false, body = '', action, labe
   if (action) dialog.querySelector('.btn-primary').onclick = action;
 }
 
-function showRelease(dialog, config) {
+function showRelease(dialog, config, attempt = 0) {
   const { version, release_version, release_note, check_error, jobs } = config;
   if (isPending(jobs[0]) && jobs[0].operation === 'upgrade') {
     followMaintenance(jobs[0], dialog);
@@ -102,9 +104,24 @@ function showRelease(dialog, config) {
   const reason = updateApproval(config);
   const body = `${release_note ? `<pre>${escapeHtml(release_note)}</pre>` : ''}
     <p class="update-note">${escapeHtml(reason || '安装前会备份数据并验证恢复。切换服务时会短暂中断，更新成功后页面将自动刷新。')}</p>`;
+  const pending = reason && config.executor?.automatic && !isPending(jobs[0]) && jobs[0]?.status !== 'maintenance';
+  if (pending && attempt < 12) {
+    setTimeout(async () => {
+      if (!dialog.isConnected) return;
+      try {
+        const fresh = await api('/api/admin/system');
+        if (!dialog.isConnected) return;
+        renderMaintenance(fresh);
+        showRelease(dialog, fresh, attempt + 1);
+      } catch (error) {
+        showUpdate(dialog, '无法核对镜像', error.message, { label:'重新检查', action:checkForUpdates });
+      }
+    }, 3000);
+    if (attempt) return;
+  }
   showUpdate(dialog, '发现新版本 v' + release_version, '当前版本 v' + version, {
-    body, dismiss: reason ? '关闭' : '稍后再说', label: '立即更新',
-    action: reason ? null : async () => {
+    body, dismiss: reason ? '关闭' : '稍后再说', label: pending ? '重新核对' : '立即更新',
+    action: pending ? checkForUpdates : reason ? null : async () => {
       showUpdate(dialog, '正在提交更新', '目标版本 v' + release_version, { busy:true });
       try {
         await submitMaintenance('upgrade', release_version, dialog);
@@ -228,7 +245,8 @@ function renderNotices(data) {
 function renderMaintenance(config) {
   const panel = document.querySelector('#maintenance');
   if (!panel || state.activeSection !== 'system') return;
-  const {executor,jobs,available,release_version,version} = config;
+  const {executor,jobs,available,release_version} = config;
+  const mode = {linux:'Linux 一键安装','1panel':'1Panel 本地应用',baota:'宝塔 Docker 编排'}[config.installMode] || 'Docker Compose';
   const status = config.check_error || (available ? `可用版本 v${release_version}` : config.checked_at ? '未发现更高的稳定版本' : '尚未检查');
   document.querySelector('#release-status').innerHTML = `<strong>${escapeHtml(status)}</strong><p class="muted">上次检查 ${formatDate(config.checked_at)}</p>
     ${config.release_note ? `<pre class="api-help">${escapeHtml(config.release_note)}</pre>` : ''}`;
@@ -237,9 +255,9 @@ function renderMaintenance(config) {
   const approved = !updateApproval(config);
   const targets = {backup:'',verify:'',upgrade:approved ? release_version : null,rollback:executor?.rollback};
   const disabled = pending || active==='maintenance' || !executor;
-  panel.innerHTML = `<p>${!executor ? (pending ? '等待主机回报进度，服务切换期间可能暂时断开。' : '主机维护执行服务未连接，当前仅可检查版本。') : approved ?
+  panel.innerHTML = `<p>${mode} · ${executor?.automatic ? '稳定版通道' : executor ? '手动批准通道' : '未连接'}</p><p>${!executor ? (pending ? '等待主机回报进度，服务切换期间可能暂时断开。' : '主机维护执行服务未连接，当前仅可检查版本。') : approved ?
     `主机已批准 v${escapeHtml(release_version)} · ${escapeHtml(executor.platform)} · 提交 ${escapeHtml(executor.revision?.slice(0,10))}<br><code>${escapeHtml(executor.digest)}</code>` :
-    '执行服务在线。安装更新前需由主机管理员核准版本和镜像摘要。'}</p>
+    executor.automatic ? (available ? updateApproval(config) : '维护服务在线，检测到新版本后将自动核对镜像。') : '执行服务在线。安装更新前需由主机管理员核准版本和镜像摘要。'}</p>
     <div class="head-actions">${Object.entries(taskNames).map(([op,label]) =>
       `<button type="button" data-op="${op}" class="btn btn-secondary" ${disabled || targets[op]==null ? 'disabled' : ''}>${label}${targets[op] ? ' v'+escapeHtml(targets[op]) : ''}</button>`).join('')}</div>
     ${jobs.map(job => `<div class="task-record"><strong>#${job.id} ${taskNames[job.operation]} ${escapeHtml(job.target)} · ${taskStates[job.status]}</strong>
@@ -404,4 +422,44 @@ async function inspectHistory(before = '') {
       };
     } catch (error) { toastMessage(error.message); }
   });
+}
+
+async function openAliasBatch() {
+  const initial=Array.from(document.querySelectorAll('#aliases-table tbody input[type=checkbox]:checked'),b=>b.value);
+  const data=await api('/api/admin/integrations/query');
+  const aliases=await loadGrantDirectory(data);
+  openModal('批量管理子邮箱',`<form class="key-editor">
+    <div class="grant-sections">
+      <div data-picker></div>
+      <label class="field">操作<select name="task"><option value="expiry">修改子邮箱查询密钥有效期</option><option value="enable">启用子邮箱</option><option value="disable">停用子邮箱</option></select></label>
+      <div data-expiry></div>
+      <small class="muted">只修改选中的子邮箱，保留原查询密钥。API 密钥的授权范围和期限不变。</small>
+    </div>
+    <div class="grant-footer"><span role="alert" class="danger-text"></span><button class="btn btn-primary">确认操作</button></div>
+  </form>`);
+  const form=modalRoot.querySelector('form');
+  form.closest('.modal').classList.add('grant-modal');
+  const selected=mailboxPicker(form.querySelector('[data-picker]'),aliases,{initial,accounts:data.accounts,links:grantIndex(data.keys,aliases)});
+  const term=form.querySelector('[data-expiry]'),expiry=mountExpiry(term);
+  const task=form.elements.task;
+  task.onchange=()=>{
+    term.hidden=task.value!=='expiry';
+    term.querySelector('input').disabled=term.hidden || expiry.read().unit==='never';
+  };
+  form.onsubmit=async event=>{
+    event.preventDefault();
+    const error=form.querySelector('[role=alert]');
+    if(!selected.size) return error.textContent='请先选择子邮箱';
+    if(!term.hidden && expiry.preview()==='期限无效') return error.textContent='请检查有效期';
+    const change=term.hidden ? {enabled:task.value==='enable'} : {expiry:expiry.read()};
+    if(!confirm(`对 ${selected.size} 个子邮箱执行「${task.selectedOptions[0].text}」${term.hidden?'':'，预计到期时间 '+expiry.preview()}？`)) return;
+    const submit=form.querySelector('.grant-footer button');
+    submit.disabled=true;
+    try {
+      const result=await api('/api/admin/bulk/aliases',{method:'POST',body:JSON.stringify({ids:[...selected].map(Number),...change})});
+      if(form.isConnected) closeModal();
+      toastMessage(`已更新 ${result.count} 个子邮箱`+(result.missing.length?`，${result.missing.length} 个已不存在`:''));
+      await loadState();
+    } catch(e) { error.textContent=e.message; submit.disabled=false; }
+  };
 }

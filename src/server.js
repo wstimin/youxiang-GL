@@ -1,6 +1,7 @@
 'use strict';
 
 const path = require('node:path');
+const { readFileSync } = require('node:fs');
 const express = require('express');
 const helmet = require('helmet');
 const { ImapFlow } = require('imapflow');
@@ -21,12 +22,12 @@ const loginLimit = Number(process.env.LOGIN_LIMIT_PER_15_MINUTES || 10);
 const mailPageSize = Math.max(1, Math.min(50, Number(process.env.MAIL_PAGE_SIZE || 20)));
 const loginFailureLimit = Number(process.env.LOGIN_FAILURE_LIMIT_PER_15_MINUTES || 5);
 const workerFreshSeconds = Math.max(90, Number(process.env.IMAP_POLL_SECONDS || 15) * 4);
-const mailRetentionDays = Math.max(1, Math.min(30, Number(process.env.MAIL_RETENTION_DAYS || 7)));
-const { searchBody } = require('./search');
-const { registerOperations, settings, isNewer, build } = require('./operations');
+const { searchBody, parsePublicCursor, makePublicCursor } = require('./search');
+const { registerOperations, settings, isNewer, build, validPurchaseUrl } = require('./operations');
 const adminAllowedIps = new Set(String(process.env.ADMIN_ALLOWED_IPS || '')
   .split(',').map((item) => item.trim()).filter(Boolean));
 const rateBuckets = new Map();
+const { expiryDate } = require('../public/expiry');
 const { mailProviders, createAlias } = require('./mailboxes');
 
 if (process.env.TRUST_PROXY === '1') app.set('trust proxy', 1);
@@ -218,7 +219,6 @@ function publicMailboxResponse(alias, stats, runtime) {
     lastCheckedAt: alias.last_checked_at,
     lastMessageAt: stats.latest_received_at,
     totalMessages: stats.total_count,
-    retentionDays: runtime?.retention || mailRetentionDays,
     refreshAfterSeconds: runtime?.refresh || Math.max(30, Math.min(300, Number(process.env.PUBLIC_MAIL_REFRESH_SECONDS || 60)))
   };
 }
@@ -246,22 +246,6 @@ function publicCodeMessageResponse(message) {
   };
 }
 
-function parsePublicCursor(value) {
-  if (!value) return { receivedAt: null, id: null };
-  try {
-    const decoded = JSON.parse(Buffer.from(String(value), 'base64url').toString('utf8'));
-    const id = Number(decoded.id);
-    if (typeof decoded.receivedAt !== 'string' || !Number.isFinite(Date.parse(decoded.receivedAt)) || !Number.isSafeInteger(id) || id < 1) throw new Error('invalid cursor');
-    return { receivedAt: decoded.receivedAt, id };
-  } catch (_error) {
-    return null;
-  }
-}
-
-function makePublicCursor(row) {
-  return row ? Buffer.from(JSON.stringify({ receivedAt: row.cursor_time || row.received_at, id: row.id })).toString('base64url') : null;
-}
-
 function totpEntryResponse(entry, secret) {
   return {
     id: entry.id,
@@ -272,11 +256,11 @@ function totpEntryResponse(entry, secret) {
   };
 }
 
-async function saveStandaloneTotp(input, issuerInput = '', accountNameInput = '') {
-  const parsed = parseTotpInput(input);
-  generateTotp(parsed.secret);
+async function convertStandaloneTotp({secret, issuer:issuerInput, accountName:accountNameInput}, save) {
+  const parsed = parseTotpInput(secret);
   const issuer = parsed.issuer || String(issuerInput || '').trim().slice(0, 120);
   const accountName = parsed.accountName || String(accountNameInput || '').trim().slice(0, 160);
+  if (!save) return totpEntryResponse({issuer,account_name:accountName}, parsed.secret);
   const result = await pool.query(
     `INSERT INTO totp_entries(
        secret_encrypted, secret_fingerprint, secret_hint, issuer, account_name, last_used_at
@@ -288,7 +272,7 @@ async function saveStandaloneTotp(input, issuerInput = '', accountNameInput = ''
      RETURNING id, issuer, account_name`,
     [encrypt(parsed.secret), digest(`totp:${parsed.secret}`), parsed.secret.slice(-4), issuer, accountName]
   );
-  return { entry: result.rows[0], secret: parsed.secret };
+  return totpEntryResponse(result.rows[0], parsed.secret);
 }
 
 function adminNetwork(req, res, next) {
@@ -360,7 +344,11 @@ async function createSession(userId, req, res) {
   return csrfToken;
 }
 
+const { panelSetup, registerSetup } = require('./setup');
+registerSetup(app, { adminNetwork, noStore, rateLimit });
+
 async function ensureAdmin() {
+  if (panelSetup()) return;
   const result = await pool.query('SELECT COUNT(*)::int AS count FROM users');
   if (result.rows[0].count > 0) return;
   const email = normalizeEmail(process.env.ADMIN_EMAIL);
@@ -403,9 +391,14 @@ app.get('/health', async (_req, res) => {
     res.status(503).json({ ok: false, database: 'error', worker: 'unknown' });
   }
 });
-app.get('/', (_req, res) => {
+const homepage = readFileSync(path.join(__dirname, '..', 'public', 'index.html'), 'utf8');
+app.get('/', async (_req, res) => {
   noStore(res);
-  res.sendFile(path.join(__dirname, '..', 'public', 'index.html'));
+  const { purchaseUrl } = await settings();
+  const button = validPurchaseUrl(purchaseUrl)
+    ? `<a id="mail-purchase" class="btn btn-primary btn-sm" href="${new URL(purchaseUrl).href.replaceAll('&', '&amp;').replaceAll('"', '&quot;')}" target="_blank" rel="noopener noreferrer" aria-label="邮箱购买（新标签页打开）"><i data-lucide="shopping-cart" class="icon"></i><span>邮箱购买</span></a>`
+    : '';
+  res.type('html').send(homepage.replace('<!-- mail-purchase -->', () => button));
 });
 app.get('/admin/login', adminNetwork, (_req, res) => {
   noStore(res);
@@ -435,30 +428,34 @@ app.post('/api/query', async (req, res, next) => {
     const codeOnly = String(req.body.status || '') === 'code';
     const cursor = parsePublicCursor(req.body.cursor);
     if (!cursor) return res.status(400).json({ error: '邮件游标无效' });
-    const retention = req.body.fullText ? (await settings()).retention : mailRetentionDays;
-    const days = Number(req.body.searchDays || retention);
-    if (!Number.isInteger(days) || days < 1) return res.status(400).json({error:'搜索时间范围无效'});
+    const days = req.body.searchDays == null ? null : Number(req.body.searchDays);
+    if (days !== null && (!Number.isInteger(days) || days < 1 || days > 30)) {
+      return res.status(400).json({error:'请选择有效的收件时间'});
+    }
     const full = req.body.fullText === true && !codeOnly && keyword;
+    const searchDays = full ? Math.min(days ?? 30, (await settings()).retention) : days;
     const [messageResult, statsResult, runtimeResult] = await Promise.all([
-      full ? searchBody({id:alias.id, token_digest:digest(token)}, keyword, cursor, limit, Math.min(days, retention)) : pool.query(
+      full ? searchBody({id:alias.id, token_digest:digest(token)}, keyword, cursor, limit, searchDays) : pool.query(
       `SELECT id, sender, subject, body_preview, received_at, received_at::text AS cursor_time,
               code_encrypted, code_masked, confidence, code_expires_at
        FROM mail_messages
        WHERE alias_id = $1 AND mail_expires_at > NOW()
          AND ($2 = '' OR sender ILIKE '%' || $2 || '%' OR subject ILIKE '%' || $2 || '%'
               OR body_preview ILIKE '%' || $2 || '%')
+         AND ($7::int IS NULL OR received_at >= NOW() - $7::int * interval '1 day')
          AND ($3::boolean = FALSE OR (code_encrypted IS NOT NULL AND code_expires_at > NOW()))
          AND ($4::timestamptz IS NULL OR (received_at, id) < ($4::timestamptz, $5::bigint))
        ORDER BY received_at DESC, id DESC LIMIT $6`,
-      [alias.id, keyword, codeOnly, cursor.receivedAt, cursor.id, limit + 1]
+      [alias.id, keyword, codeOnly, cursor.receivedAt, cursor.id, limit + 1, searchDays]
     ), pool.query(
       `SELECT COUNT(*)::int AS total_count,
               MAX(received_at) AS latest_received_at
        FROM mail_messages
-       WHERE alias_id = $1 AND mail_expires_at > NOW()`,
-      [alias.id]
+       WHERE alias_id = $1 AND mail_expires_at > NOW()
+         AND ($2::int IS NULL OR received_at >= NOW() - $2::int * interval '1 day')`,
+      [alias.id, searchDays]
     ), pool.query(
-      `SELECT status, (SELECT retention_days FROM system_settings) AS retention, (SELECT refresh_seconds FROM system_settings) AS refresh,
+      `SELECT status, (SELECT refresh_seconds FROM system_settings) AS refresh,
               heartbeat_at > NOW() - ($1::text || ' seconds')::interval AS fresh
        FROM runtime_status
        WHERE service = 'worker'`,
@@ -600,7 +597,7 @@ app.post('/api/query/batch-inbox', async (req, res, next) => {
     const aliases = [...new Map(matched.rows.map((row) => [row.id, row])).values()];
     const aliasIds = aliases.map((alias) => alias.id);
     const runtimeResult = await pool.query(
-      `SELECT status, (SELECT retention_days FROM system_settings) AS retention, (SELECT refresh_seconds FROM system_settings) AS refresh,
+      `SELECT status, (SELECT refresh_seconds FROM system_settings) AS refresh,
               heartbeat_at > NOW() - ($1::text || ' seconds')::interval AS fresh
        FROM runtime_status
        WHERE service = 'worker'`,
@@ -697,12 +694,10 @@ app.post('/api/query/totp', async (req, res, next) => {
       ? req.body.entries.slice(0, 50)
       : [{ secret: req.body.secret, issuer: req.body.issuer, accountName: req.body.accountName }];
     if (!requested.length) return res.status(400).json({ error: '请输入至少一个 2FA 密钥' });
+    const save = req.body.save === true;
     const converted = [];
-    for (const item of requested) {
-      const saved = await saveStandaloneTotp(item.secret, item.issuer, item.accountName);
-      converted.push(totpEntryResponse(saved.entry, saved.secret));
-    }
-    await audit({ actor: 'public', action: 'totp_converted', target: converted.map((item) => item.id).join(','), ip });
+    for (const item of requested) converted.push(await convertStandaloneTotp(item || {}, save));
+    await audit({ actor:'public', action:'totp_converted', target:save ? converted.map(item=>item.id).join(',') : '', ip });
     res.json({ totps: converted });
   } catch (error) {
     if (/TOTP|HOTP|2FA|Base32|otpauth/.test(error.message || '')) {
@@ -938,7 +933,7 @@ app.post('/api/admin/mail-account/:id/sync', ...adminApi(async (req, res) => {
   if (!Number.isInteger(days) || days < 0 || days > (await settings()).retention) return res.status(400).json({ error: '补收范围超出保留期' });
   const result = await pool.query(
     `UPDATE mail_accounts SET next_retry_at = NULL, backfill_days = COALESCE(NULLIF($2, 0), backfill_days), sync_requested_at = NOW(), status = 'pending', updated_at = NOW()
-     WHERE id = $1 AND enabled = TRUE RETURNING email`,
+     WHERE id = $1 AND enabled = TRUE AND provider<>'api' RETURNING email`,
     [req.params.id, days]
   );
   if (!result.rowCount) return res.status(404).json({ error: '母邮箱不存在或已停用' });
@@ -1155,6 +1150,7 @@ app.patch('/api/admin/mail-account/:id', ...adminApi(async (req, res) => {
   const current = await pool.query('SELECT * FROM mail_accounts WHERE id = $1', [req.params.id]);
   if (!current.rowCount) return res.status(404).json({ error: '母邮箱不存在' });
   const email = normalizeEmail(req.body.email);
+  if(current.rows[0].provider==='api') return res.status(409).json({error:'请在第三方 API 接入中编辑'});
   const config = mailAccountConfig(req.body, current.rows[0]);
   const suppliedPassword = String(req.body.appPassword || '').trim();
   if ((current.rows[0].pending_auth || current.rows[0].oauth_refresh) && !suppliedPassword) return res.status(400).json({error:'请先填写授权密码或使用 Microsoft 授权'});
@@ -1220,9 +1216,10 @@ app.post('/api/admin/aliases', ...adminApi(async (req, res) => {
   const address = normalizeEmail(req.body.address);
   const label = String(req.body.label || '').trim().slice(0, 80);
   const accountId = Number(req.body.mailAccountId);
-  const expiresDays = req.body.expiresDays ? Math.max(1, Math.min(3650, Number(req.body.expiresDays))) : null;
-  if (!validEmail(address) || !Number.isSafeInteger(accountId) || accountId < 1 || (expiresDays !== null && !Number.isInteger(expiresDays))) return res.status(400).json({ error: '请填写有效的子邮箱' });
-  const created = await createAlias(pool, accountId, address, label, { expiresDays });
+  const expiresAt = expiryDate(req.body.expiry ?? (req.body.expiresDays
+    ? {unit:'days',value:Number(req.body.expiresDays)} : {unit:'never'}));
+  if (!validEmail(address) || !Number.isSafeInteger(accountId) || accountId < 1 || expiresAt === undefined) return res.status(400).json({ error: '请填写有效的子邮箱' });
+  const created = await createAlias(pool, accountId, address, label, { expiresAt });
   if (!created) return res.status(409).json({ error: '该子邮箱已经存在' });
   await audit({ actor: `user:${req.admin.id}`, action: 'alias_created', target: address, ip: extractClientIp(req) });
   res.status(201).json({ ok: true, ...created });
@@ -1232,9 +1229,10 @@ app.patch('/api/admin/aliases/:id', ...adminApi(async (req, res) => {
   const address = normalizeEmail(req.body.address);
   const label = String(req.body.label || '').trim().slice(0, 80);
   const accountId = Number(req.body.mailAccountId);
-  const expiryMode = String(req.body.expiryMode || 'keep');
-  const expiresDays = Math.max(1, Math.min(3650, Number(req.body.expiresDays || 30)));
-  if (!validEmail(address) || !Number.isSafeInteger(accountId) || !Number.isInteger(expiresDays) || !['keep', 'never', 'days'].includes(expiryMode)) {
+  const term = req.body.expiry ?? {unit:req.body.expiryMode || 'keep',value:Number(req.body.expiresDays || 30)};
+  const keep = term.unit === 'keep';
+  const expiresAt = keep ? null : expiryDate(term);
+  if (!validEmail(address) || !Number.isSafeInteger(accountId) || expiresAt === undefined) {
     return res.status(400).json({ error: '请填写有效的子邮箱配置' });
   }
   const result = await transaction(async db => {
@@ -1252,9 +1250,8 @@ app.patch('/api/admin/aliases/:id', ...adminApi(async (req, res) => {
          WHERE id = $6`, [accountId, address, digest(token), encrypt(token), token.slice(-6), old.id]);
     }
     const updated = await db.query(
-      `UPDATE aliases SET label = $1, token_expires_at = CASE WHEN $2 = 'keep' THEN token_expires_at
-        WHEN $2 = 'never' THEN NULL ELSE NOW() + $3::int * INTERVAL '1 day' END,
-        updated_at = NOW() WHERE id = $4 RETURNING id, address`, [label, expiryMode, expiresDays, old.id]);
+      `UPDATE aliases SET label = $1, token_expires_at = CASE WHEN $2 THEN token_expires_at ELSE $3::timestamptz END,
+        updated_at = NOW() WHERE id = $4 RETURNING id, address`, [label, keep, expiresAt, old.id]);
     return { alias: updated.rows[0], changed, previous: old.mail_account_id + '/' + old.address };
   });
   if (!result) return res.status(404).json({ error: '子邮箱不存在' });

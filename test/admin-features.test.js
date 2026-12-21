@@ -46,7 +46,7 @@ test('mail, alias, and TOTP records have scoped edit routes', () => {
   assert.doesNotMatch(mailEdit, /enabled = TRUE/);
   assert.match(mailEdit, /mail_account_edited/);
   assert.match(aliasEdit, /label = \$1/);
-  assert.match(aliasEdit, /WHEN \$2 = 'keep' THEN token_expires_at/);
+  assert.match(aliasEdit, /WHEN \$2 THEN token_expires_at ELSE \$3::timestamptz/);
   assert.match(aliasEdit, /if \(changed && req.body.confirmRebind !== true\)/);
   assert.match(aliasEdit, /if \(changed\) \{[\s\S]+assignment_locked = TRUE, alias_id = NULL[\s\S]+token_digest = \$3/);
   assert.match(aliasEdit, /alias_edited/);
@@ -70,9 +70,13 @@ test('mail, alias, and TOTP records have scoped edit routes', () => {
   assert.match(adminHtml, /class="admin-presence"/);
   assert.match(adminHtml, /id="unmatched-table"/);
   assert.match(adminHtml, /vendor\/lucide\.js\?v=20260809-7/);
-  assert.match(adminHtml, /admin\.js\?v=20261221-6/);
-  assert.match(adminHtml, /operations\.js\?v=20261221-6/);
-  assert.match(adminHtml, /admin-design\.css\?v=20261221-6/);
+  assert.match(adminHtml, /admin\.js\?v=120-5/);
+  for (const script of ['expiry','grant-controls','key-editor','source-editor']) {
+    assert.ok(adminHtml.includes('/assets/'+script+'.js?v=120-5'));
+  }
+  assert.match(adminHtml, /operations\.js\?v=120-5/);
+  assert.match(adminHtml, /admin-design\.css\?v=120-5/);
+  assert.match(adminHtml, /integrations\.js\?v=120-5/);
   assert.doesNotMatch(adminHtml, /styles\.css/);
   assert.match(adminHtml, />管理中心</);
   assert.match(adminHtml, /<title>mail管理<\/title>/);

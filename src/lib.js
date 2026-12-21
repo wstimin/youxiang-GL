@@ -112,8 +112,8 @@ function extractClientIp(req) {
   return String(req.ip || req.socket?.remoteAddress || '').replace(/^::ffff:/, '');
 }
 
-async function audit({ actor, action, target = '', ip = '', detail = '' }) {
-  await pool.query(
+async function audit({ actor, action, target = '', ip = '', detail = '' }, db = pool) {
+  await db.query(
     `INSERT INTO audit_logs(actor, action, target, ip_digest, detail)
      VALUES ($1, $2, $3, $4, $5)`,
     [actor, action, target, ip ? digest(ip) : null, String(detail).slice(0, 500)]

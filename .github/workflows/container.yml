@@ -9,7 +9,6 @@ on:
 
 permissions:
   contents: read
-  packages: write
 
 concurrency:
   group: container-${{ github.ref }}
@@ -28,6 +27,14 @@ jobs:
           node-version: 22
           cache: npm
 
+      - name: Check release version
+        if: github.ref_type == 'tag'
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$GITHUB_REF_NAME" = "v$version"
+          test "$version" = "$(node -p "require('./package-lock.json').version")"
+
       - name: Install dependencies
         run: npm ci
 
@@ -37,8 +44,43 @@ jobs:
       - name: Run tests
         run: npm test
 
+      - name: Package and validate installers
+        run: |
+          for file in deploy.sh scripts/*.sh packaging/*.sh; do sh -n "$file"; done
+          npm run package:panels
+          version="$(node -p "require('./package.json').version")"
+          cd dist
+          test -s "codemail-1panel-v$version.tar.gz"
+          test -s "codemail-baota-v$version.tar.gz"
+          sha256sum --check SHA256SUMS
+          for file in *.tar.gz; do tar -xzf "$file"; done
+          for dir in codemail/*.*.*/ codemail-baota/; do
+            (
+              cd "$dir"
+              test -s image/src/custom-source.js
+              test -s image/public/source-editor.js
+              test ! -e image/data
+              test ! -e image/.env
+              mkdir -p config
+              touch config/app.env config/db.env .env
+              CONTAINER_NAME=codemail-test CODEMAIL_PORT=17891 PANEL_APP_PORT_HTTP=17890 APP_IMAGE=codemail:test docker compose config -q
+            )
+          done
+
+      - name: Save panel packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: codemail-panels
+          if-no-files-found: error
+          path: |
+            dist/*.tar.gz
+            dist/SHA256SUMS
+
   container:
     needs: test
+    permissions:
+      contents: read
+      packages: write
     runs-on: ubuntu-latest
     steps:
       - name: Check out repository
@@ -81,3 +123,41 @@ jobs:
           cache-to: type=gha,mode=max
           provenance: mode=max
           sbom: true
+
+      - name: Verify both published architectures
+        if: github.event_name != 'pull_request'
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}:sha-${GITHUB_SHA:0:7}"
+          if [[ "$GITHUB_REF_TYPE" = tag ]]; then image="ghcr.io/${GITHUB_REPOSITORY,,}:$GITHUB_REF_NAME"; fi
+          docker buildx imagetools inspect "$image" --raw |
+            jq -e '[.manifests[].platform | select(.os=="linux") | .architecture] | contains(["amd64","arm64"])'
+
+  release:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [test, container]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: codemail-panels
+          path: dist
+      - name: Publish verified installers on GitHub Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="$GITHUB_REF_NAME"
+          (cd dist && sha256sum --check SHA256SUMS)
+          files=("dist/codemail-1panel-$tag.tar.gz" "dist/codemail-baota-$tag.tar.gz" dist/SHA256SUMS)
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release download "$tag" --dir existing --pattern 'codemail-*.tar.gz' --pattern SHA256SUMS
+            for file in "${files[@]}"; do cmp "$file" "existing/${file##*/}"; done
+          else
+            notes=(--generate-notes)
+            if [[ -s "docs/$tag.md" ]]; then notes=(--notes-file "docs/$tag.md"); fi
+            gh release create "$tag" --verify-tag --title "CodeMail $tag" "${notes[@]}" "${files[@]}"
+          fi

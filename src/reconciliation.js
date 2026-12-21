@@ -16,7 +16,7 @@ function registerReconciliation(app, adminApi) {
     const { retention } = await settings();
     if (!Number.isInteger(days) || days<1 || days>retention) return res.status(400).json({error:'超出保留期'});
     const result = await pool.query(`INSERT INTO mail_reconciliation(account_id,admin_id,days)
-      SELECT id,$2,$3 FROM mail_accounts WHERE id=$1 AND enabled AND NOT pending_auth
+      SELECT id,$2,$3 FROM mail_accounts WHERE id=$1 AND enabled AND NOT pending_auth AND provider<>'api'
       ON CONFLICT DO NOTHING RETURNING id`, [accountId,req.admin.id,days]);
     if (!result.rowCount) return res.status(409).json({error:'邮箱不可用或已有核查任务'});
     await audit({actor:'user:'+req.admin.id,action:'reconcile_scan',target:String(result.rows[0].id)});
@@ -91,7 +91,7 @@ async function processReconciliation(synchronize) {
       ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING *`);
   const batch = result.rows[0];
   if (!batch) return;
-  const account = (await pool.query('SELECT * FROM mail_accounts WHERE id=$1 AND enabled AND NOT pending_auth',[batch.account_id])).rows[0];
+  const account = (await pool.query("SELECT * FROM mail_accounts WHERE id=$1 AND enabled AND NOT pending_auth AND provider<>'api'",[batch.account_id])).rows[0];
   const report = {folders:[]};
   if (batch.status==='applying') report.baseline=batch.report.folders;
   batch.report=report;

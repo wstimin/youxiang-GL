@@ -64,6 +64,11 @@ const closeBatchInboxImportButton = document.querySelector('#close-batch-inbox-i
 const cancelBatchInboxImportButton = document.querySelector('#cancel-batch-inbox-import');
 const totpView = document.querySelector('#totp-view');
 const totpForm = document.querySelector('#totp-query-form');
+const totpSaveDialog = document.querySelector('#totp-save-dialog');
+const totpSaveForm = document.querySelector('#totp-save-form');
+const totpSaveError = document.querySelector('#totp-save-error');
+const totpIssuer = document.querySelector('#totp-issuer');
+const totpAccount = document.querySelector('#totp-account-name');
 const totpSecretInput = document.querySelector('#totp-secret');
 const totpQrFileInput = document.querySelector('#totp-qr-file');
 const totpQrUploadButton = document.querySelector('#totp-qr-upload');
@@ -85,7 +90,7 @@ function createMailState(filter) {
     token: '',
     filter,
     keyword: '',
-    searchScope: '',
+    searchDays: '',
     cursor: null,
     loading: false,
     error: '',
@@ -117,6 +122,7 @@ let activeBatchInboxTokens = [];
 let batchInboxSearchTimer;
 let batchInboxInFlight = false;
 let batchInboxState = { results: [], keyword: '', selectedMailboxIndex: null, selectedMessageId: null, initialized: false };
+let nextTotpId = 0;
 let totpCountdownTimer;
 let totpRefreshInFlight = false;
 
@@ -237,6 +243,15 @@ function scheduleMailRefresh(seconds = mailState.mailbox?.refreshAfterSeconds ||
   updateTimers();
 }
 
+function mailFilters(state) {
+  return {
+    keyword: state.keyword,
+    fullText: state.filter === 'all' && Boolean(state.keyword),
+    searchDays: Number(state.searchDays) || undefined,
+    status: state.filter === 'code' ? 'code' : ''
+  };
+}
+
 async function pollForNewMail(refreshSeconds = 60, state = mailState) {
   if (mailRefreshInFlight || state.loading || state.searchTimer || !state.token || state !== mailState || inboxWorkspace.dataset.view !== 'mail') {
     if (state === mailState) scheduleMailRefresh(refreshSeconds, state);
@@ -250,10 +265,7 @@ async function pollForNewMail(refreshSeconds = 60, state = mailState) {
       token,
       cursor: null,
       limit: 1,
-      keyword: state.keyword,
-      fullText: Boolean(state.searchScope),
-      searchDays: Number(state.searchScope) || undefined,
-      status: state.filter === 'code' ? 'code' : ''
+      ...mailFilters(state)
     });
     if (token !== state.token || requestId !== state.requestId) return;
     updateMailbox(data, state);
@@ -335,7 +347,7 @@ function selectAccessMail(filter = 'all') {
   }
   mailErrorBox.textContent = next.error;
   mailSearchInput.value = next.keyword;
-  mailSearchScope.value = next.searchScope;
+  mailSearchScope.value = next.searchDays;
   clearMailSearchButton.classList.toggle('hidden', !next.keyword);
   mailTokenInput.required = !next.token;
   setPublicView('mail');
@@ -360,10 +372,10 @@ function updateMailFilterUi() {
   mailView.querySelector('.public-tool-head h1').textContent = title;
   mailView.setAttribute('aria-label',title);
   mailSearchScope.hidden = codeOnly;
-  mailSearchInput.placeholder = codeOnly ? '验证码 / code / OTP' : mailState.searchScope ? '搜索发件人、主题或已保存全文' : '搜索发件人、主题或正文前 320 字';
+  mailSearchInput.placeholder = codeOnly ? '验证码 / code / OTP' : '搜索发件人、主题或正文';
   mailPlaceholder.querySelector('.public-placeholder-icon').textContent = codeOnly ? '🔢' : '📬';
   mailPlaceholder.querySelector('strong').textContent = codeOnly ? '等待接收验证码' : '邮箱结果显示在这里';
-  mailPlaceholder.querySelector('span:last-child').textContent = codeOnly ? '输入查询密钥后，最新有效验证码会显示在这里。' : '输入查询密钥后，可以查看保留期内的收件箱。';
+  mailPlaceholder.querySelector('span:last-child').textContent = codeOnly ? '输入查询密钥后，最新有效验证码会显示在这里。' : '输入查询密钥后，即可查看收件箱。';
   for (const button of mailForm.querySelectorAll('[data-mail-filter]')) {
     button.classList.toggle('active',button.dataset.mailFilter===mailState.filter);
     button.type = button.dataset.mailFilter===mailState.filter ? 'submit' : 'button';
@@ -467,10 +479,7 @@ async function loadMessages({ reset = false, unlock = false, search = false, sta
       token,
       cursor: reset ? null : state.cursor,
       limit: state.filter === 'code' ? 1 : undefined,
-      keyword: state.keyword,
-      fullText: Boolean(state.searchScope),
-      searchDays: Number(state.searchScope) || undefined,
-      status: state.filter === 'code' ? 'code' : ''
+      ...mailFilters(state)
     });
     if (requestId !== state.requestId) return false;
     const messages = Array.isArray(data.messages) ? data.messages : [];
@@ -702,7 +711,7 @@ function renderBatchInboxMailboxes() {
     const count = Number(mailbox?.matchedMessages || 0);
     const countLabel = batchInboxState.keyword ? `${count} 封匹配 / ${Number(mailbox?.totalMessages || 0)} 封` : `${Number(mailbox?.totalMessages || 0)} 封`;
     const title = mailbox?.address || `查询项 ${item.index + 1}`;
-    const latest = mailbox?.lastMessageAt ? `最近 ${formatMailDate(mailbox.lastMessageAt, true)}` : '保留期内无邮件';
+    const latest = mailbox?.lastMessageAt ? `最近 ${formatMailDate(mailbox.lastMessageAt, true)}` : '暂无邮件';
     const invalid = item.status === 'invalid' || item.status === 'invalid_format';
     return `<button class="batch-inbox-mailbox ${batchInboxState.selectedMailboxIndex === item.index ? 'active' : ''} ${invalid ? 'is-invalid' : ''}" type="button" data-batch-inbox-mailbox="${item.index}">
       <span class="batch-inbox-group-index">${item.index + 1}</span>
@@ -729,7 +738,7 @@ function renderBatchInboxMessages() {
   } else if (item.messages.length) {
     batchInboxMessages.innerHTML = `<div class="batch-inbox-message-list">${item.messages.map((message) => renderBatchInboxMessage(message, item.index)).join('')}</div>${item.nextCursor ? `<div class="batch-inbox-load"><button class="btn btn-secondary" type="button" data-batch-inbox-more="${item.index}"><i data-lucide="chevrons-down" class="icon"></i><span>加载更多</span></button></div>` : ''}`;
   } else {
-    batchInboxMessages.innerHTML = `<div class="batch-inbox-empty"><i data-lucide="mail-search"></i><span>${batchInboxState.keyword ? '这个邮箱没有匹配的邮件。' : '这个邮箱在保留期内没有邮件。'}</span></div>`;
+    batchInboxMessages.innerHTML = `<div class="batch-inbox-empty"><i data-lucide="mail-search"></i><span>${batchInboxState.keyword ? '这个邮箱没有匹配的邮件。' : '这个邮箱暂无邮件。'}</span></div>`;
   }
   batchInboxMessages.querySelectorAll('[data-batch-inbox-message]').forEach((button) => button.addEventListener('click', () => {
     const mailboxIndex = Number(button.dataset.mailboxIndex);
@@ -767,7 +776,7 @@ function renderBatchInbox() {
   const withMail = valid.filter((item) => Number(item.mailbox?.matchedMessages || 0) > 0).length;
   const total = valid.reduce((sum, item) => sum + Number(item.mailbox?.totalMessages || 0), 0);
   const matched = valid.reduce((sum, item) => sum + Number(item.mailbox?.matchedMessages || 0), 0);
-  batchInboxSummary.innerHTML = `<div><span>邮箱</span><strong>${valid.length}</strong></div><div><span>${batchInboxState.keyword ? '匹配邮箱' : '有邮件'}</span><strong>${withMail}</strong></div><div><span>${batchInboxState.keyword ? '匹配邮件' : '保留期内邮件'}</span><strong>${batchInboxState.keyword ? matched : total}</strong></div><div><span>无效密钥</span><strong>${invalid}</strong></div>`;
+  batchInboxSummary.innerHTML = `<div><span>邮箱</span><strong>${valid.length}</strong></div><div><span>${batchInboxState.keyword ? '匹配邮箱' : '有邮件'}</span><strong>${withMail}</strong></div><div><span>${batchInboxState.keyword ? '匹配邮件' : '邮件总数'}</span><strong>${batchInboxState.keyword ? matched : total}</strong></div><div><span>无效密钥</span><strong>${invalid}</strong></div>`;
   renderBatchInboxMailboxes();
   renderBatchInboxMessages();
   batchInboxStatus.textContent = batchInboxState.keyword ? `正在显示“${batchInboxState.keyword}”的分组搜索结果` : `已加载 ${results.length} 个查询项`;
@@ -778,7 +787,7 @@ async function loadBatchInbox({ preserveSelection = true, errorBox = batchInboxE
   if (batchInboxInFlight || !activeBatchInboxTokens.length) return;
   batchInboxInFlight = true;
   errorBox.textContent = '';
-  batchInboxStatus.textContent = '正在查询保留期内的邮件…';
+  batchInboxStatus.textContent = '正在查询邮件…';
   refreshBatchInboxButton.disabled = true;
   const previousItem = selectedBatchInboxItem();
   const previousAddress = previousItem?.mailbox?.address || '';
@@ -886,14 +895,15 @@ function renderTotps() {
   totpResultBox.classList.toggle('hidden', !entries.length);
   if (!entries.length) {
     clearInterval(totpCountdownTimer);
+    totpResultBox.replaceChildren();
     return;
   }
-  totpResultBox.innerHTML = `<div class="result-meta totp-result-meta"><strong>当前会话中的 2FA</strong><span>${entries.length} 条独立密钥</span></div><div class="totp-entry-list">${entries.map((item) => `<section class="totp-entry" data-totp-entry="${item.data.id}">
-    <div class="totp-entry-head"><div class="totp-identity">${renderTotpAvatar(item.data.issuer)}<div><h2>${escapeHtml(item.data.issuer || '未命名平台')}</h2><p>${escapeHtml(item.data.accountName || `密钥末四位 ${item.data.secretHint}`)}</p></div></div><button class="btn btn-danger btn-icon" type="button" data-remove-totp="${item.data.id}" title="从当前页面移除" aria-label="从当前页面移除"><i data-lucide="x" class="icon"></i></button></div>
-    <div class="totp-code-line"><span class="code-value totp-code-value">${escapeHtml(item.data.code)}</span><button class="btn btn-secondary btn-icon" type="button" data-copy-totp="${item.data.id}" title="复制 2FA 验证码" aria-label="复制 2FA 验证码"><i data-lucide="copy" class="icon"></i></button></div>
-    <div class="totp-entry-foot"><span class="totp-live-dot"></span><span data-totp-remaining="${item.data.id}">${item.data.remaining} 秒后自动刷新</span><span class="totp-secret-hint">末四位 ${escapeHtml(item.data.secretHint)}</span></div>
+  totpResultBox.innerHTML = `<div class="result-meta totp-result-meta"><strong>动态码</strong><span>${entries.length} 个账号</span></div><div class="totp-entry-list">${entries.map((item) => `<section class="totp-entry" data-totp-entry="${item.id}">
+    <div class="totp-entry-head"><div class="totp-identity">${renderTotpAvatar(item.issuer)}<div><h2>${escapeHtml(item.issuer || '2FA 账号')}</h2><p>${escapeHtml(item.accountName || '动态验证码')}</p></div></div><button class="btn btn-danger btn-icon" type="button" data-remove-totp="${item.id}" title="从当前页面移除" aria-label="从当前页面移除"><i data-lucide="x" class="icon"></i></button></div>
+    <div class="totp-code-line"><span class="code-value totp-code-value">${escapeHtml(item.code)}</span><button class="btn btn-secondary btn-icon" type="button" data-copy-totp="${item.id}" title="复制 2FA 验证码" aria-label="复制 2FA 验证码"><i data-lucide="copy" class="icon"></i></button></div>
+    <div class="totp-entry-foot"><span class="totp-live-dot"></span><span data-totp-remaining="${item.id}"></span><span class="totp-status">${item.saved ? '已保存' : '仅本页'}</span></div>
   </section>`).join('')}</div>`;
-  document.querySelectorAll('[data-copy-totp]').forEach((button) => button.addEventListener('click', () => copyCode(activeTotps.get(button.dataset.copyTotp).data.code, '2FA 验证码已复制')));
+  document.querySelectorAll('[data-copy-totp]').forEach((button) => button.addEventListener('click', () => copyCode(activeTotps.get(button.dataset.copyTotp).code, '2FA 验证码已复制')));
   document.querySelectorAll('[data-remove-totp]').forEach((button) => button.addEventListener('click', () => {
     activeTotps.delete(button.dataset.removeTotp);
     renderTotps();
@@ -907,9 +917,8 @@ function startTotpCountdown() {
   const update = () => {
     let shouldRefresh = false;
     for (const item of activeTotps.values()) {
-      const elapsed = Math.floor((Date.now() - item.receivedAt) / 1000);
-      const remaining = Math.max(0, item.data.remaining - elapsed);
-      const label = document.querySelector(`[data-totp-remaining="${item.data.id}"]`);
+      const remaining = Math.max(0, Math.ceil((item.expiresAt - Date.now()) / 1000));
+      const label = document.querySelector(`[data-totp-remaining="${item.id}"]`);
       if (label) label.textContent = remaining ? `${remaining} 秒后自动刷新` : '正在生成最新动态码';
       if (!remaining) shouldRefresh = true;
     }
@@ -917,10 +926,6 @@ function startTotpCountdown() {
   };
   update();
   totpCountdownTimer = setInterval(update, 1000);
-}
-
-async function convertTotps(entries) {
-  return request('/api/query/totp', { entries });
 }
 
 async function detectQrCode(file) {
@@ -942,13 +947,14 @@ async function refreshTotps() {
   if (totpRefreshInFlight || !activeTotps.size) return;
   totpRefreshInFlight = true;
   try {
-    const current = [...activeTotps.values()];
-    const response = await convertTotps(current.map((item) => ({ secret: item.secret })));
-    for (const data of response.totps) {
-      const existing = current.find((item) => item.data.id === data.id);
-      if (existing) activeTotps.set(String(data.id), { secret: existing.secret, data, receivedAt: Date.now() });
-    }
-    renderTotps();
+    await Promise.all([...activeTotps.values()].map(async item => {
+      const next = await localTotp(item.key);
+      if (activeTotps.get(item.id) !== item) return;
+      Object.assign(item, next);
+      const code = totpResultBox.querySelector(`[data-totp-entry="${item.id}"] .totp-code-value`);
+      if (code) code.textContent = next.code;
+    }));
+    if (activeTotps.size) startTotpCountdown();
   } catch (error) {
     clearInterval(totpCountdownTimer);
     totpErrorBox.textContent = error.message;
@@ -1043,7 +1049,7 @@ refreshCurrentViewButton.addEventListener('click', async () => {
       newMailBanner.classList.add('hidden');
       if (!await loadMessages({ reset: true })) return;
     } else if (view === 'totp') {
-      if (!activeTotps.size) return void showToast('请先添加 2FA 账号');
+      if (!activeTotps.size) return void showToast('请先查询动态码');
       await refreshTotps();
     }
     showToast('已刷新');
@@ -1059,9 +1065,12 @@ mailLoadMoreButton.addEventListener('click', async () => {
 });
 
 mailSearchScope.addEventListener('change', () => {
-  mailState.searchScope = mailSearchScope.value;
-  mailSearchInput.placeholder = mailState.searchScope ? '搜索发件人、主题或已保存全文' : '搜索发件人、主题或正文前 320 字';
-  mailSearchInput.dispatchEvent(new Event('input'));
+  const state = mailState;
+  state.searchDays = mailSearchScope.value;
+  if (!state.token || !state.resultsVisible) return;
+  clearTimeout(state.searchTimer);
+  state.searchTimer = null;
+  loadMessages({reset:true, search:true, state}).catch(error => reportMailError(state,error));
 });
 mailSearchInput.addEventListener('input', () => {
   clearTimeout(mailState.searchTimer);
@@ -1190,38 +1199,92 @@ totpQrUploadButton.addEventListener('click', () => totpQrFileInput.click());
 totpQrFileInput.addEventListener('change', async () => {
   const file = totpQrFileInput.files[0];
   if (!file) return;
-  totpErrorBox.textContent = '';
+  const errorBox = totpSaveDialog.open ? totpSaveError : totpErrorBox;
+  errorBox.textContent = '';
   totpQrUploadButton.disabled = true;
   try {
     totpSecretInput.value = await detectQrCode(file);
-    showToast('二维码已识别，请确认后转换');
+    showToast('二维码已识别');
     totpSecretInput.focus();
   } catch (error) {
-    totpErrorBox.textContent = error.message;
+    errorBox.textContent = error.message;
   } finally {
     totpQrUploadButton.disabled = false;
     totpQrFileInput.value = '';
   }
 });
 
-totpForm.addEventListener('submit', async (event) => {
+totpForm.addEventListener('submit', event => {
   event.preventDefault();
-  totpErrorBox.textContent = '';
-  const button = totpForm.querySelector('[type="submit"]');
-  const secret = totpSecretInput.value.trim();
-  button.disabled = true;
-  try {
-    const response = await convertTotps([{ secret, issuer: document.querySelector('#totp-issuer').value, accountName: document.querySelector('#totp-account-name').value }]);
-    const data = response.totps[0];
-    activeTotps.set(String(data.id), { secret, data, receivedAt: Date.now() });
-    totpForm.reset();
-    renderTotps();
-  } catch (error) {
-    totpErrorBox.textContent = error.message;
-  } finally {
-    button.disabled = false;
-  }
+  handleTotp(false);
 });
+const secretField = totpSecretInput.closest('.field');
+const secretSlot = document.createElement('div');
+document.querySelector('#totp-save').addEventListener('click', () => {
+  totpErrorBox.textContent = totpSaveError.textContent = '';
+  if (totpSecretInput.value.trim()) {
+    try {
+      const parsed = parseTotpInput(totpSecretInput.value);
+      totpIssuer.value = parsed.issuer;
+      totpAccount.value = parsed.accountName;
+    } catch (error) {
+      totpErrorBox.textContent = error.message;
+      totpSecretInput.focus();
+      return;
+    }
+  } else {
+    // Hold the original row height while the dialog borrows the empty input.
+    secretSlot.style.height = secretField.offsetHeight + 'px';
+    secretField.replaceWith(secretSlot);
+    totpIssuer.parentElement.before(secretField);
+  }
+  totpSaveDialog.showModal();
+});
+document.querySelector('#totp-save-cancel').addEventListener('click', () => totpSaveDialog.close());
+totpSaveDialog.addEventListener('cancel', event => {
+  if (totpSaveForm.querySelector('[type="submit"]').disabled) event.preventDefault();
+});
+totpSaveDialog.addEventListener('close', () => {
+  if (secretSlot.isConnected) secretSlot.replaceWith(secretField);
+  totpSaveForm.reset();
+});
+totpSaveForm.addEventListener('submit', event => {
+  event.preventDefault();
+  handleTotp(true);
+});
+
+async function handleTotp(save) {
+  const errorBox = save ? totpSaveError : totpErrorBox;
+  errorBox.textContent = '';
+  const form = save ? totpSaveForm : totpForm;
+  if (form.querySelector('[type="submit"]').disabled) return;
+  const buttons = form.querySelectorAll('button');
+  for (const button of buttons) button.disabled = true;
+  try {
+    const parsed = parseTotpInput(totpSecretInput.value);
+    const issuer = (save && totpIssuer.value.trim()) || parsed.issuer;
+    const accountName = (save && totpAccount.value.trim()) || parsed.accountName;
+    const {key, fingerprint} = await prepareLocalTotp(parsed.secret);
+    const previous = [...activeTotps.values()].find(item => item.fingerprint === fingerprint);
+    if (save) {
+      await request('/api/query/totp', {save:true, secret:parsed.secret, issuer, accountName});
+    }
+    const id = previous?.id ?? String(++nextTotpId);
+    activeTotps.set(id, {
+      id, key, fingerprint, ...await localTotp(key),
+      issuer:issuer || previous?.issuer, accountName:accountName || previous?.accountName,
+      saved:save || Boolean(previous?.saved)
+    });
+    totpSecretInput.value = '';
+    if (save) totpSaveDialog.close();
+    renderTotps();
+    if (save) showToast('2FA 已保存');
+  } catch (error) {
+    errorBox.textContent = error.message;
+  } finally {
+    for (const button of buttons) button.disabled = false;
+  }
+}
 
 const loadObserver = new IntersectionObserver((entries) => {
   const state = mailStates.all;

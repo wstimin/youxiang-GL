@@ -31,6 +31,19 @@ test('generates the RFC 6238 compatible six digit token and timing metadata', ()
   });
 });
 
+test('browser and server agree on TOTP periods, short secrets and RFC 6238 vectors', async () => {
+  const { prepareLocalTotp, localTotp } = require('../public/totp-tools');
+  for (const secret of ['GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ','JBSWY3DPEHPK3PXP','ABCD2345']) {
+    const { key } = await prepareLocalTotp(secret);
+    assert.equal(key.extractable, false);
+    for (const time of [59000,59999,60000,1111111109000,1234567890000]) {
+      const result = await localTotp(key,time);
+      assert.equal(result.code,generateTotp(secret,time).code);
+      assert.equal(result.expiresAt,Math.floor(time / 30000) * 30000 + 30000);
+    }
+  }
+});
+
 test('public and routine admin responses never expose a stored TOTP secret', () => {
   const server = require('node:fs').readFileSync('src/server.js', 'utf8');
   const publicTotpRoute = server.slice(server.indexOf("app.post('/api/query/totp'"), server.indexOf("app.post('/api/admin/login'"));
@@ -97,20 +110,29 @@ test('public page keeps mail and TOTP in separate tabs and forms', () => {
   assert.match(html, /id="mail-query-form"/);
   assert.match(html, /id="totp-query-form"/);
   assert.match(html, /id="totp-secret"/);
-  assert.match(html, />保存并生成动态码</);
+  assert.match(html, />查询动态码</);
+  assert.match(html, />保存 2FA</);
+  const queryForm = html.match(/<form id="totp-query-form"[^]*?<\/form>/)[0];
+  const saveDialog = html.match(/<dialog id="totp-save-dialog"[^]*?<\/dialog>/)[0];
+  assert.match(queryForm, /id="totp-secret"/);
+  assert.doesNotMatch(queryForm, /totp-issuer|totp-account-name|服务名称/);
+  assert.match(saveDialog, /id="totp-issuer"[^]*id="totp-account-name"[^]*确认保存/);
+  assert.equal(html.match(/id="totp-secret"/g).length,1);
+  assert.doesNotMatch(html, /提交后密钥会加密保存在服务器|保存并生成动态码/);
   assert.doesNotMatch(html, /转换并保存 2FA/);
   assert.doesNotMatch(script, /已转换并同步到管理后台/);
   assert.match(html, /id="totp-view"/);
-  assert.match(html, /styles\.css\?v=20261221-8/);
+  assert.match(html, /styles\.css\?v=120-3/);
   assert.match(html, /vendor\/lucide\.js\?v=20260809-7/);
-  assert.match(html, /query\.js\?v=20261221-8/);
+  assert.match(html, /query\.js\?v=120-3/);
   assert.match(html, /data-public-view="totp"[\s\S]*?2FA 工具/);
   assert.doesNotMatch(html, /class="twofa-mark"/);
   assert.doesNotMatch(html, /data-lucide="shield-keyhole"/);
   assert.doesNotMatch(html, /id="totp-token"/);
   assert.match(script, /request\('\/api\/query', \{/);
   assert.match(script, /limit: state\.filter === 'code' \? 1 : undefined/);
-  assert.match(script, /request\('\/api\/query\/totp', \{ entries \}\)/);
+  assert.match(script, /if \(save\)[^]*?request\('\/api\/query\/totp', \{save:true/);
+  assert.doesNotMatch(script.slice(script.indexOf('async function refreshTotps'),script.indexOf('const lastPanelView')), /request\(|fetch\(/);
   assert.match(script, /const activeTotps = new Map\(\)/);
   assert.match(script, /function renderTotpAvatar/);
   assert.match(script, /class="totp-entry"/);

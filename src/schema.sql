@@ -97,7 +97,7 @@ INSERT INTO mail_folders(
 )
 SELECT id, 'INBOX', '\\Inbox', TRUE, uid_validity,
        last_uid, body_sync_completed_at, last_synced_at
-FROM mail_accounts
+FROM mail_accounts WHERE provider <> 'api'
 ON CONFLICT (mail_account_id, path) DO NOTHING;
 
 CREATE INDEX IF NOT EXISTS mail_folders_account_idx
@@ -402,13 +402,25 @@ ALTER TABLE mail_accounts ADD COLUMN IF NOT EXISTS oauth_refresh TEXT;
 ALTER TABLE mail_accounts ADD COLUMN IF NOT EXISTS oauth_access TEXT;
 ALTER TABLE mail_accounts ADD COLUMN IF NOT EXISTS oauth_expires TIMESTAMPTZ;
 ALTER TABLE mail_accounts ADD COLUMN IF NOT EXISTS last_checked_at TIMESTAMPTZ;
+-- Existing query keys keep their explicit alias IDs. Management always uses account IDs.
+ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS scope_type TEXT NOT NULL DEFAULT 'aliases'
+  CHECK (scope_type IN ('aliases','accounts','all') AND (scope_type <> 'all' OR (kind='query' AND cardinality(scope)=0)));
+UPDATE api_keys SET scope_type='accounts' WHERE kind='manage' AND scope_type='aliases';
+ALTER TABLE api_keys ALTER COLUMN expires_at DROP NOT NULL;
+ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS paused BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS revision INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS scope_since TIMESTAMPTZ;
 ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS allowed_emails TEXT[] NOT NULL DEFAULT '{}';
+ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS setup_domain TEXT;
 ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS retention_days INTEGER;
+ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS purchase_url TEXT NOT NULL DEFAULT '';
 ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS schema_version INTEGER NOT NULL DEFAULT 1;
 
 ALTER TABLE api_sources ADD COLUMN IF NOT EXISTS oauth_access TEXT;
 ALTER TABLE api_sources ADD COLUMN IF NOT EXISTS oauth_expires TIMESTAMPTZ;
 ALTER TABLE api_sources ADD COLUMN IF NOT EXISTS graph_cursor TEXT;
+ALTER TABLE api_sources ADD COLUMN IF NOT EXISTS custom_config TEXT;
+ALTER TABLE api_sources ADD COLUMN IF NOT EXISTS revision INTEGER NOT NULL DEFAULT 1;
 CREATE TABLE IF NOT EXISTS oauth_requests (
   state_hash TEXT PRIMARY KEY, session_hash TEXT NOT NULL REFERENCES sessions(id_hash) ON DELETE CASCADE,
   email TEXT NOT NULL, verifier TEXT NOT NULL, kind TEXT NOT NULL, account_id BIGINT REFERENCES mail_accounts(id) ON DELETE CASCADE, expires_at TIMESTAMPTZ NOT NULL

@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>安装 CodeMail</title>
+  <link rel="icon" href="/assets/public-mail-favicon.svg">
+  <link rel="stylesheet" href="/assets/theme.css?v=20261221-1">
+  <link rel="stylesheet" href="/assets/setup.css?v=120">
+  <script defer src="/assets/setup.js?v=120"></script>
+</head>
+<body>
+<main>
+  <header><img src="/assets/public-mail-favicon.svg" width="36" height="36" alt=""><strong>CodeMail</strong><span id="platform">首次安装</span></header>
+  <ol aria-label="安装步骤"><li aria-current="step">检查服务</li><li>站点配置</li><li>创建管理员</li></ol>
+  <form>
+    <section>
+      <h1>检查安装环境</h1><p>确认数据库、收信和后台更新服务的连接状态。</p>
+      <dl><dt>PostgreSQL 数据库</dt><dd>检查中</dd><dt>邮件收取进程</dt><dd>检查中</dd><dt>主机更新服务</dt><dd>检查中</dd></dl>
+      <button type="button" id="retry">重新检查</button>
+    </section>
+    <section hidden>
+      <h1>确认站点配置</h1><p>域名和 HTTPS 证书由面板管理。请使用正式域名完成安装。</p>
+      <label>当前访问域名<input name="domain" readonly></label>
+      <label>邮件保留天数<input name="retention" type="number" min="1" max="30" value="7" required></label>
+      <p>支持 1 至 30 天，可在系统设置中调整。</p>
+    </section>
+    <section hidden>
+      <h1>创建管理员</h1>
+      <p>请在安装目录的 config/app.env 中复制 SETUP_KEY。</p>
+      <label>安装码<input name="code" required autocomplete="off" minlength="48" maxlength="48" placeholder="粘贴 48 位安装码"></label>
+      <label>管理员邮箱<input name="email" required type="email" autocomplete="username" maxlength="254"></label>
+      <label>登录密码<input name="password" type="password" required minlength="8" maxlength="256" autocomplete="new-password" placeholder="至少 8 位"></label>
+      <label>确认密码<input name="confirm" type="password" required autocomplete="new-password"></label>
+    </section>
+    <div role="alert"></div>
+    <footer><button type="button" id="previous" hidden>上一步</button><button type="submit" class="primary" disabled>下一步</button></footer>
+  </form>
+  <section id="done" hidden><h1>安装完成</h1><p>管理员已创建，安装入口已关闭。</p><a class="primary" href="/admin/login">进入后台登录</a></section>
+</main>
+</body></html>

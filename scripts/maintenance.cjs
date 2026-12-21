@@ -27,16 +27,59 @@ function runDocker(args, options={}) {
   return result.stdout.trim();
 }
 
-function host(docker=runDocker) {
-  const compose = (args,opts) => docker(['compose','-f','compose.production.yaml',...args],opts);
+// Only the fixed project's current stable tag can enter the automatic channel.
+async function stableRelease(from, target, platform, request = fetch) {
+  if (!version.test(from) || !version.test(target) || !['linux/amd64','linux/arm64'].includes(platform) ||
+      target.localeCompare(from,'en',{numeric:true}) <= 0) return null;
+  const signal = AbortSignal.timeout(13000);
+  const get = async (url, headers = {}) => {
+    const response = await request(url, { signal, headers, redirect:'error' });
+    if (!response.ok) throw new Error('无法核对正式版本');
+    return response.json();
+  };
+  const github = 'https://api.github.com/repos/wstimin/youxiang-GL';
+  const release = await get(github + '/releases/latest');
+  if (release.draft || release.prerelease || release.tag_name !== 'v' + target) return null;
+  const commit = await get(github + '/commits/' + release.tag_name);
+  const {token} = await get('https://ghcr.io/token?service=ghcr.io&scope=repository:wstimin/youxiang-gl:pull');
+  const index = await get('https://ghcr.io/v2/wstimin/youxiang-gl/manifests/' + release.tag_name, {
+    Authorization:'Bearer ' + token, Accept:'application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json'
+  });
+  const item = index.manifests?.find(m => m.platform?.os + '/' + m.platform?.architecture === platform);
+  if (!sha.test(item?.digest) || !/^[0-9a-f]{40}$/.test(commit.sha)) return null;
+  return {from,version:target,revision:commit.sha,platform,digest:item.digest,
+    schema:1,fromSchema:1,compatible:true,channel:'stable'};
+}
+
+function deployment(mode = 'linux') {
+  if (!['linux','1panel','baota'].includes(mode)) throw new Error('未知安装类型');
+  const panel = mode !== 'linux';
+  const file = panel ? 'docker-compose.yml' : 'compose.production.yaml';
+  return {mode,file,files:['.env',file,'backup.sh',...(panel ? ['config/app.env','config/db.env'] : ['Caddyfile'])]};
+}
+
+function host(docker=runDocker, mode=process.env.CODEMAIL_MODE || 'linux') {
+  const layout = deployment(mode);
+  const automatic = process.env.CODEMAIL_CHANNEL === 'stable';
+  let project = '';
+  const compose = (args,opts) => {
+    // Panels may override the Compose project name independently of the directory.
+    if (mode !== 'linux' && !project) {
+      project = docker(['ps','-a','--filter','label=com.docker.compose.project.working_dir='+process.cwd(),
+        '--filter','label=com.docker.compose.service=db','--format','{{.Label "com.docker.compose.project"}}']);
+      if (!/^[a-z0-9][a-z0-9_-]*$/.test(project)) throw new Error('无法确定面板编排项目');
+    }
+    return docker(['compose',...(project ? ['-p',project] : []),'-f',layout.file,...args],opts);
+  };
   const sql = input => compose(['exec','-T','db','sh','-ec',
     'exec psql -X -qAt -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"'],{input});
   const inspect = (object,template) => docker(['inspect','--format',template,object]);
   const image = () => inspect(compose(['ps','-q','web']),'{{.Image}}');
   const current = () => JSON.parse(compose(['exec','-T','web','wget','-qO-','http://127.0.0.1:3000/api/version']));
   const schema = () => Number(sql('SELECT schema_version FROM system_settings'));
+  let candidate = null;
   const readApproval = () => {
-    if (!fs.existsSync('approved-release.json')) return null;
+    if (!fs.existsSync('approved-release.json')) return candidate;
     const stat = fs.lstatSync('approved-release.json');
     if (!stat.isFile() || stat.uid!==0 || (stat.mode & 0o022)) return null;
     const approval = JSON.parse(fs.readFileSync('approved-release.json','utf8'));
@@ -45,7 +88,33 @@ function host(docker=runDocker) {
   const prior = () => fs.existsSync('recovery-config/rollback.json')
     ? JSON.parse(fs.readFileSync('recovery-config/rollback.json','utf8')) : null;
   return {
-    sql, readApproval, prior, schema,
+    sql, readApproval, prior, schema, mode, automatic,
+    async discover() {
+      if (!automatic || fs.existsSync('approved-release.json')) return;
+      const target = sql("SELECT release_version FROM system_settings WHERE COALESCE(check_error,'')=''");
+      if (!version.test(target)) return;
+      const from = current().version;
+      if (target.localeCompare(from,'en',{numeric:true}) <= 0 || schema() !== 1) return;
+      const platform = inspect(image(),'{{.Os}}/{{.Architecture}}');
+      const cache = 'recovery-config/stable.json';
+      if (fs.existsSync(cache)) {
+        const stat = fs.lstatSync(cache);
+        if (!stat.isFile() || stat.uid !== 0 || (stat.mode & 0o022)) throw new Error('版本缓存权限异常');
+        const saved = JSON.parse(fs.readFileSync(cache,'utf8'));
+        if (saved.target === target && saved.from === from && saved.platform === platform &&
+            Date.now() - stat.mtimeMs < (saved.candidate ? 3600000 : 60000)) {
+          candidate = saved.candidate;
+          return;
+        }
+      }
+      try {
+        candidate = await stableRelease(from,target,platform);
+      } finally {
+        fs.mkdirSync('recovery-config',{recursive:true,mode:0o700});
+        fs.writeFileSync(cache+'.tmp',JSON.stringify({from,target,platform,candidate}),{mode:0o600});
+        fs.renameSync(cache+'.tmp',cache);
+      }
+    },
     preflight(operation,target) {
       const old = { ...current(), schema:schema(), image:image() };
       if (!sha.test(old.image) || !version.test(old.version) || !old.schema) throw new Error('基线无效');
@@ -54,7 +123,7 @@ function host(docker=runDocker) {
       if (operation==='backup' || operation==='verify') return {old};
       const release = readApproval();
       const back = prior();
-      if (!release || sql(`SELECT count(*) FROM runtime_status WHERE service='worker'
+      if (sql(`SELECT count(*) FROM runtime_status WHERE service='worker'
         AND status IN ('running','idle') AND heartbeat_at>NOW()-interval '90 seconds'`)!=='1') throw new Error('预检失败');
       if (sql(`SELECT (EXISTS(SELECT 1 FROM mail_import_jobs WHERE completed_at IS NULL)
         OR EXISTS(SELECT 1 FROM mail_reconciliation WHERE status IN ('scanning','applying','requested','queued'))
@@ -64,10 +133,10 @@ function host(docker=runDocker) {
       old.errors=JSON.parse(sql("SELECT COALESCE(json_agg(id),'[]') FROM mail_accounts WHERE enabled AND status='error'"));
       if (operation==='rollback') {
         if (!back || !back.compatible || !sha.test(back.image) || back.version!==target ||
-            old.image!==back.installed || !release.compatible || release.from!==target) throw new Error('不允许回退');
+            old.image!==back.installed || (back.channel !== 'stable' && (!release?.compatible || release.from!==target))) throw new Error('不允许回退');
         return {old,next:{...back,schema:old.schema},compatible:true};
       }
-      if (operation!=='upgrade' || target!==release.version || release.from!==old.version || release.fromSchema!==old.schema) {
+      if (!release || operation!=='upgrade' || target!==release.version || release.from!==old.version || release.fromSchema!==old.schema) {
         throw new Error('目标版本未通过预检');
       }
       return {old,next:release,compatible:release.compatible};
@@ -75,7 +144,8 @@ function host(docker=runDocker) {
     backup(old) {
       fs.mkdirSync('recovery-config',{recursive:true,mode:0o700});
       const dir = fs.mkdtempSync(path.join('recovery-config','before-'));
-      for (const file of ['.env','compose.production.yaml','Caddyfile','backup.sh']) fs.copyFileSync(file,path.join(dir,file));
+      if (layout.mode !== 'linux') fs.mkdirSync(path.join(dir,'config'),{mode:0o700});
+      for (const file of layout.files) fs.copyFileSync(file,path.join(dir,file));
       fs.writeFileSync(path.join(dir,'baseline.json'),JSON.stringify(old));
       const output = compose(['run','--rm','-T','--no-deps','backup','sh','/usr/local/bin/backup.sh','once'],{timeout:1800000});
       const name = /\/(codevault-[A-Za-z0-9-]+\.sql\.gz)$/.exec(output)?.[1];
@@ -104,6 +174,10 @@ function host(docker=runDocker) {
       docker(['pull','--platform',next.platform,ref],{timeout:1800000});
       if (inspect(ref,'{{.Os}}/{{.Architecture}}')!==next.platform ||
           inspect(ref,'{{index .Config.Labels "org.opencontainers.image.revision"}}')!==next.revision) throw new Error('镜像平台或提交不匹配');
+      if (next.channel==='stable' && (inspect(ref,'{{index .Config.Labels "io.codemail.update-contract"}}')!=='compose-v1-schema-1' ||
+          inspect(ref,'{{index .Config.Labels "org.opencontainers.image.version"}}')!=='v'+next.version)) {
+        throw new Error('该版本需要手动迁移');
+      }
       next.image=inspect(ref,'{{.Id}}');
       if (!sha.test(next.image)) throw new Error('镜像标识无效');
     },
@@ -144,7 +218,7 @@ function host(docker=runDocker) {
       fs.renameSync('.env.maintenance','.env');
     },
     saveRollback(old,next,compatible) {
-      fs.writeFileSync('recovery-config/rollback.json',JSON.stringify({...old,installed:next.image,compatible}));
+      fs.writeFileSync('recovery-config/rollback.json',JSON.stringify({...old,installed:next.image,compatible,channel:next.channel}));
     },
     stop() { compose(['stop','worker','web']); }
   };
@@ -202,10 +276,11 @@ async function execute(job, ops, report) {
 
 async function tick(ops) {
   const {sql}=ops;
+  try { await ops.discover?.(); } catch { console.error('未取得正式版清单，本轮不能自动升级'); }
   const approved=ops.readApproval();
   const prior=ops.prior();
-  const info={version:approved?.version, digest:approved?.digest, platform:approved?.platform,
-    revision:approved?.revision, from:approved?.from, rollback:prior?.compatible && approved?.compatible && prior.version===approved.from ? prior.version : null};
+  const info={mode:ops.mode,automatic:ops.automatic,version:approved?.version, digest:approved?.digest, platform:approved?.platform,
+    revision:approved?.revision, from:approved?.from, rollback:prior?.compatible && (prior.channel==='stable' || (approved?.compatible && prior.version===approved.from)) ? prior.version : null};
   sql(`INSERT INTO runtime_status(service,status,detail) VALUES('maintenance','idle',${quote(JSON.stringify(info))})
        ON CONFLICT(service) DO UPDATE SET heartbeat_at=NOW(),status='idle',detail=EXCLUDED.detail`);
   // Host flock guarantees any running row here was interrupted, never replay a switch.
@@ -222,7 +297,7 @@ async function tick(ops) {
   });
 }
 
-module.exports = {execute,validRelease,tick,host};
+module.exports = {execute,validRelease,tick,host,deployment,stableRelease};
 if (require.main===module) {
   process.umask(0o077);
   tick(host()).catch(()=>{console.error('维护执行失败，请检查数据库、磁盘和服务状态');process.exitCode=1;});

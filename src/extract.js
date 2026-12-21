@@ -60,7 +60,7 @@ function cleanPlainText(value) {
 }
 
 function looksLikeHtml(value) {
-  return /<\s*(?:!doctype|html|head|body|title|meta|link|style|script|table|thead|tbody|tr|td|div|p|span|br|a|img|section|article|header|footer|h[1-6]|ul|ol|li)\b/i
+  return /<\s*(?:!doctype|html|head|body|title|meta|link|style|script|table|thead|tbody|tr|td|div|p|span|br|a|img|section|article|header|footer|h[1-6]|ul|ol|li|b|i|em|strong|small|a|pre|code|font)\b/i
     .test(String(value || ''));
 }
 

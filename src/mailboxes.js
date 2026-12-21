@@ -8,13 +8,13 @@ const mailProviders = Object.freeze({
   outlook: { host: 'outlook.office365.com', port: 993, secure: true }
 });
 
-async function createAlias(db, accountId, address, label, { expiresDays = null, startNow = false } = {}) {
+async function createAlias(db, accountId, address, label, { expiresAt = null, startNow = false } = {}) {
   const token = 'cv_' + randomToken(24);
   const result = await db.query(
     `INSERT INTO aliases(mail_account_id, address, label, token_digest, token_encrypted, token_hint, token_expires_at, bound_since)
-     VALUES ($1, $2, $3, $4, $5, $6, NOW() + $7::int * INTERVAL '1 day', CASE WHEN $8 THEN NOW() END)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, CASE WHEN $8 THEN NOW() END)
      ON CONFLICT (address) DO NOTHING RETURNING id, address`,
-    [accountId, address, label, digest(token), encrypt(token), token.slice(-6), expiresDays, startNow]
+    [accountId, address, label, digest(token), encrypt(token), token.slice(-6), expiresAt, startNow]
   );
   if (!result.rowCount) return null;
   return { alias: result.rows[0], token };

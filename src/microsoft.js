@@ -12,14 +12,15 @@ const permissions = {
   graph: 'offline_access https://graph.microsoft.com/User.Read https://graph.microsoft.com/Mail.Read'
 };
 
-function config() {
-  const { MS_CLIENT_ID: client_id, MS_CLIENT_SECRET: client_secret, DOMAIN } = process.env;
+async function config() {
+  const { MS_CLIENT_ID: client_id, MS_CLIENT_SECRET: client_secret } = process.env;
+  const DOMAIN = process.env.DOMAIN || (await pool.query('SELECT setup_domain FROM system_settings')).rows[0]?.setup_domain;
   if (!client_id || !client_secret || !/^[a-z0-9.-]+(?::\d+)?$/i.test(DOMAIN || '')) return null;
   return { client_id, client_secret, redirect_uri:`https://${DOMAIN}/microsoft-callback` };
 }
 
 async function exchange(kind, fields) {
-  const app = config();
+  const app = await config();
   if (!app) throw new Error('未配置 Microsoft OAuth');
   const response = await fetch(authority + 'token', {
     method:'POST', redirect:'error', signal:AbortSignal.timeout(15000),
@@ -87,7 +88,7 @@ async function graphPage(source, days, maxBytes) {
 
 function registerMicrosoft(app, adminApi, testImap) {
   app.post('/api/admin/microsoft/start', ...adminApi(async (req,res) => {
-    const appConfig = config();
+    const appConfig = await config();
     if (!appConfig) return res.status(409).json({error:'请在 Web 和 Worker 配置 DOMAIN、MS_CLIENT_ID 和 MS_CLIENT_SECRET'});
     const email = normalizeEmail(req.body.email);
     const kind = req.body.kind;

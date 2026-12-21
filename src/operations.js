@@ -2,11 +2,12 @@
 
 const { pool, transaction, audit, extractClientIp, normalizeEmail, decrypt } = require('./lib');
 const { recipientAddresses } = require('./extract');
+const { expiryDate } = require('../public/expiry');
 const { version } = require('../package.json');
 
 const build = { version, revision: process.env.APP_REVISION || '' };
 const settingsSql = `SELECT COALESCE(poll_seconds, $1) AS poll, COALESCE(refresh_seconds, $2) AS refresh,
-  COALESCE(retention_days,$3) AS retention, checked_at, release_version, release_note, check_error FROM system_settings`;
+  COALESCE(retention_days,$3) AS retention, purchase_url AS "purchaseUrl", checked_at, release_version, release_note, check_error FROM system_settings`;
 async function settings() {
   const result = await pool.query(settingsSql, [
     Math.max(5, Number(process.env.IMAP_POLL_SECONDS || 15)),
@@ -14,6 +15,16 @@ async function settings() {
     Math.max(1, Math.min(30, Number(process.env.MAIL_RETENTION_DAYS || 7)))
   ]);
   return result.rows[0];
+}
+
+function validPurchaseUrl(value) {
+  if (typeof value !== 'string' || value.length > 2048 || !/^https?:\/\/[^/\\\s]/i.test(value) || /[\s\\\u0000-\u001f]/.test(value)) return false;
+  try {
+    const url = new URL(value);
+    return !url.username && !url.password;
+  } catch {
+    return false;
+  }
 }
 
 function isNewer(latest, current) {
@@ -61,7 +72,7 @@ function registerOperations(app, adminApi) {
   app.get('/api/version', (_req, res) => res.set('Cache-Control','no-store').json(build));
   app.get('/api/admin/system', ...adminApi(async (_req, res) => {
     const config = await settings();
-    res.json({ ...build, ...config, ...await maintenanceState(), available: Boolean(config.release_version && isNewer(config.release_version,version)) });
+    res.json({ ...build, ...config, installMode:process.env.INSTALL_MODE || 'linux', ...await maintenanceState(), available: Boolean(config.release_version && isNewer(config.release_version,version)) });
   }));
   app.post('/api/admin/maintenance', ...adminApi(async (req, res) => {
     const { operation, target = '' } = req.body;
@@ -87,26 +98,39 @@ function registerOperations(app, adminApi) {
     res.json({ ok:true });
   }));
   app.patch('/api/admin/system', ...adminApi(async (req, res) => {
-    const { poll, refresh, retention = null } = req.body;
+    const { poll, refresh, retention = null, purchaseUrl } = req.body;
+    const link = typeof purchaseUrl === 'string' ? purchaseUrl.trim() : purchaseUrl;
+    if (link !== undefined && link !== '' && !validPurchaseUrl(link)) {
+      return res.status(400).json({error:'请填写完整的 HTTP 或 HTTPS 购买地址，或留空隐藏按钮'});
+    }
     if (retention !== null && (!Number.isInteger(retention) || retention<1 || retention>30)) {
       return res.status(400).json({error:'邮件保留天数应为 1 至 30 天'});
     }
     if (!Number.isInteger(poll) || poll < 5 || poll > 300 || !Number.isInteger(refresh) || refresh < 30 || refresh > 300) {
       return res.status(400).json({ error:'收信间隔应为 5 至 300 秒，前台刷新间隔应为 30 至 300 秒' });
     }
-    await pool.query('UPDATE system_settings SET poll_seconds=$1, refresh_seconds=$2,retention_days=COALESCE($3,retention_days)', [poll,refresh,retention]);
-    await audit({ actor:'user:' + req.admin.id, action:'system_settings', detail: 'poll=' + poll + ', refresh=' + refresh + ', retention=' + (retention ?? 'unchanged'), ip:extractClientIp(req) });
+    await pool.query(`UPDATE system_settings SET poll_seconds=$1, refresh_seconds=$2,
+      retention_days=COALESCE($3,retention_days), purchase_url=COALESCE($4,purchase_url)`, [poll,refresh,retention,link ?? null]);
+    await audit({ actor:'user:' + req.admin.id, action:'system_settings', detail: 'poll=' + poll + ', refresh=' + refresh + ', retention=' + (retention ?? 'unchanged') + (link === undefined ? '' : ', purchase=' + (link ? 'on' : 'off')), ip:extractClientIp(req) });
     res.json({ ok:true });
   }));
   app.post('/api/admin/bulk/:resource', ...adminApi(async (req, res) => {
-    const { ids, enabled } = req.body;
-    const table = { accounts:'mail_accounts', aliases:'aliases' }[req.params.resource];
-    if (typeof table !== 'string' || typeof enabled !== 'boolean' || !Array.isArray(ids) || ids.length < 1 || ids.length > 100 ||
-        !ids.every(id => Number.isSafeInteger(id) && id > 0)) return res.status(400).json({ error:'请选择本页的有效记录' });
-    const updated = await pool.query('UPDATE ' + table + ' SET enabled=$1,updated_at=NOW() WHERE id=ANY($2::bigint[])' + (table === 'mail_accounts' ? ' AND NOT pending_auth' : '') + ' RETURNING id', [enabled,ids]);
-    const done = new Set(updated.rows.map(row => Number(row.id)));
-    await audit({ actor:'user:' + req.admin.id, action:table + (enabled ? '_enabled' : '_disabled'), detail:[...done].join(','), ip:extractClientIp(req) });
-    res.json({ count:done.size, missing:ids.filter(id => !done.has(id)) });
+    const {ids,enabled,expiry} = req.body;
+    const table = {accounts:'mail_accounts',aliases:'aliases'}[req.params.resource];
+    const timing = table==='aliases' && expiry!==undefined;
+    const value = timing ? expiryDate(expiry) : enabled;
+    if (typeof table!=='string' || (timing ? enabled!==undefined || value===undefined : typeof enabled!=='boolean' || expiry!==undefined)
+        || !Array.isArray(ids) || !ids.length || ids.length>500 || !ids.every(id=>Number.isSafeInteger(id)&&id>0)) {
+      return res.status(400).json({error:'请选择 1 至 500 条有效记录并检查操作'});
+    }
+    const column = timing ? 'token_expires_at' : 'enabled';
+    const updated = await pool.query('UPDATE '+table+' SET '+column+'=$1,updated_at=NOW() WHERE id=ANY($2::bigint[])'
+      +(table==='mail_accounts' ? ' AND NOT pending_auth' : '')+' RETURNING id',[value,ids]);
+    const done = new Set(updated.rows.map(row=>Number(row.id)));
+    const action = table+(timing ? '_expiry' : enabled ? '_enabled' : '_disabled');
+    const detail = timing ? (value?.toISOString() || '永久')+' · '+done.size+' 个' : [...done].join(',');
+    await audit({actor:'user:'+req.admin.id,action,detail,ip:extractClientIp(req)});
+    res.json({count:done.size,missing:ids.filter(id=>!done.has(id))});
   }));
   app.get('/api/admin/mail-review', ...adminApi(async (req, res) => {
     const before = Number(req.query.before) || null;
@@ -183,4 +207,4 @@ function registerOperations(app, adminApi) {
   }));
 }
 
-module.exports = { build, registerOperations, settings, checkRelease, isNewer };
+module.exports = { build, registerOperations, settings, checkRelease, isNewer, validPurchaseUrl };

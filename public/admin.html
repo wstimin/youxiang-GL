@@ -7,7 +7,7 @@
   <title>mail管理</title>
   <link rel="icon" type="image/svg+xml" href="/assets/public-mail-favicon.svg?v=20260815-2">
   <link rel="stylesheet" href="/assets/theme.css?v=20261221-1">
-  <link rel="stylesheet" href="/assets/admin-design.css?v=20261221-6">
+  <link rel="stylesheet" href="/assets/admin-design.css?v=120-5">
 </head>
 <body>
   <div class="admin-shell">
@@ -122,7 +122,7 @@
         <section id="aliases" class="section">
           <div class="section-head">
             <div><h2>子邮箱管理</h2><p>管理公开查询使用的子邮箱、独立查询密钥和启用状态。</p></div>
-            <div class="head-actions"><button id="import-aliases" class="btn btn-secondary"><i data-lucide="upload" class="icon"></i><span>批量导入</span></button><details class="export-menu"><summary class="btn btn-secondary"><i data-lucide="download" class="icon"></i>导出 ▾</summary><div><button id="export-new-aliases" class="btn btn-secondary"><i data-lucide="download" class="icon"></i><span>导出新增</span></button><button id="export-all-aliases" class="btn btn-secondary"><i data-lucide="archive" class="icon"></i><span>导出全部</span></button></div></details><button id="add-alias" class="btn btn-primary"><i data-lucide="plus" class="icon"></i><span>添加子邮箱</span></button></div>
+            <div class="head-actions"><button id="bulk-alias-picker" class="btn btn-secondary">批量管理</button><button id="import-aliases" class="btn btn-secondary"><i data-lucide="upload" class="icon"></i><span>批量导入</span></button><details class="export-menu"><summary class="btn btn-secondary"><i data-lucide="download" class="icon"></i>导出 ▾</summary><div><button id="export-new-aliases" class="btn btn-secondary"><i data-lucide="download" class="icon"></i><span>导出新增</span></button><button id="export-all-aliases" class="btn btn-secondary"><i data-lucide="archive" class="icon"></i><span>导出全部</span></button></div></details><button id="add-alias" class="btn btn-primary"><i data-lucide="plus" class="icon"></i><span>添加子邮箱</span></button></div>
           </div>
           <div id="alias-stats" class="compact-stats"></div>
           <div class="card management-card paged-card">
@@ -191,8 +191,12 @@
   <div id="toast" class="toast hidden" role="status"></div>
   <script src="/assets/vendor/lucide.js?v=20260809-7"></script>
   <script src="/assets/version.js?v=20261221-5"></script>
-  <script src="/assets/operations.js?v=20261221-6"></script>
-  <script src="/assets/integrations.js?v=20261221-5"></script>
-  <script src="/assets/admin.js?v=20261221-6"></script>
+  <script src="/assets/expiry.js?v=120-5"></script>
+  <script src="/assets/grant-controls.js?v=120-5"></script>
+  <script src="/assets/key-editor.js?v=120-5"></script>
+  <script src="/assets/operations.js?v=120-5"></script>
+  <script src="/assets/source-editor.js?v=120-5"></script>
+  <script src="/assets/integrations.js?v=120-5"></script>
+  <script src="/assets/admin.js?v=120-5"></script>
 </body>
 </html>

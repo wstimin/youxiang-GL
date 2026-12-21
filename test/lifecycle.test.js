@@ -238,6 +238,35 @@ test('mail lifecycle in isolated PostgreSQL', async t => {
     await query('DELETE FROM aliases WHERE id<>1');
   });
 
+  await t.test('the public purchase link is opt-in, safely rendered and removable', async () => {
+    const root = async () => {
+      const response = await fetch('http://127.0.0.1:' + server.address().port + '/');
+      assert.equal(response.status,200);
+      assert.match(response.headers.get('cache-control'),/no-store/);
+      return response.text();
+    };
+    const patch = (purchaseUrl, status = 200) => call('admin/system',{poll:15,refresh:60,purchaseUrl},'PATCH',status);
+    assert.equal((await call('admin/system')).purchaseUrl,'');
+    assert.doesNotMatch(await root(),/id="mail-purchase"/);
+    const url = 'https://shop.example.test/a?src=mail&lang=zh#offer';
+    await patch(' '+url+' ');
+    await patch(undefined);
+    assert.equal((await call('admin/system')).purchaseUrl,url);
+    const home = await root();
+    assert.match(home,/id="mail-purchase"[^>]+href="https:\/\/shop\.example\.test\/a\?src=mail&amp;lang=zh#offer"[^>]+target="_blank" rel="noopener noreferrer"/);
+    assert.match(home,/id="mail-purchase" class="btn btn-primary btn-sm"/);
+    assert.match(home,/邮箱购买/);
+    for (const invalid of ['javascript:alert(1)','data:text/html,abc','//shop.example.test','https://','https://admin:pw@example.test','https://shop.test/a b',true,{},null]) {
+      await patch(invalid,400);
+    }
+    assert.equal((await call('admin/system')).purchaseUrl,url);
+    await patch('http://shop.example.test/?sale=1');
+    assert.match(await root(),/href="http:\/\/shop\.example\.test\/\?sale=1"/);
+    await patch('   ');
+    assert.equal((await call('admin/system')).purchaseUrl,'');
+    assert.doesNotMatch(await root(),/id="mail-purchase"/);
+  });
+
   await t.test('settings validate bounds and failed release checks are not reported as current', async () => {
     const { isNewer, checkRelease } = require('../src/operations');
     assert.ok(isNewer('1.10.0','1.9.9'));
@@ -282,4 +311,50 @@ test('mail lifecycle in isolated PostgreSQL', async t => {
   await cleanExpired();
   assert.equal((await one('SELECT count(code_encrypted)::int AS n FROM mail_messages')).n, 0);
   await require('./extensions.cjs')({t,call,query,one,db});
+  await require('./query-api.cjs')({t,call,query});
+  await t.test('2FA queries never persist or edit a secret unless explicitly saved',async()=>{
+    const secret = 'JBSWY3DPEHPK3PXP';
+    const stored = () => one('SELECT count(*)::int AS count FROM totp_entries');
+    const initial = (await stored()).count;
+    for (const save of [undefined,false,'true']) {
+      const {totps} = await call('query/totp',{secret,save});
+      assert.match(totps[0].code,/^\d{6}$/);
+      assert.equal(totps[0].id,undefined);
+      assert.ok(!JSON.stringify(totps).includes(secret));
+    }
+    assert.equal((await stored()).count,initial);
+    const {totps:[entry]} = await call('query/totp',{secret,save:true,issuer:'Demo'});
+    assert.ok(entry.id);
+    assert.equal((await stored()).count,initial+1);
+    await call('query/totp',{entries:[{secret,issuer:'Unsaved'}]});
+    const result = await query('SELECT issuer FROM totp_entries WHERE id=$1',[entry.id]);
+    assert.equal(result.rows[0].issuer,'Demo');
+  });
+
+  await t.test('public mailbox date ranges apply with and without keywords, across pages',async()=>{
+    const {encrypt} = require('../src/lib');
+    const {token,alias} = await call('admin/aliases',{address:'range@example.test',mailAccountId:1},'POST',201);
+    await query(`INSERT INTO mail_messages(mail_account_id,alias_id,uid,uid_validity,sender,subject,body_preview,
+      body_text_encrypted,received_at,mail_expires_at)
+      SELECT 1,$1,age+1,'mail-time','sender@example.test','Letter '||age,'Hello',$2,
+        NOW()-age*interval '1 day'-interval '2 hours', NOW()+interval '1 day'
+      FROM unnest(ARRAY[0,2,5,8]) AS age`,[alias.id,encrypt('Hello from the archive')]);
+    const load = params => call('query',{token,...params});
+    for (const [searchDays,count] of [[1,1],[3,2],[7,3],[undefined,4]]) {
+      const {mailbox,messages} = await load({searchDays});
+      assert.equal(messages.length,count);
+      assert.equal(mailbox.totalMessages,count);
+      assert.equal('retentionDays' in mailbox,false);
+    }
+    const firstPage = await load({searchDays:3,limit:1});
+    const lastPage = await load({searchDays:3,limit:1,cursor:firstPage.nextCursor});
+    assert.equal(lastPage.messages[0].subject,'Letter 2');
+    assert.equal(lastPage.nextCursor,null);
+    const result = await load({searchDays:3,keyword:'archive',fullText:true});
+    assert.deepEqual(result.messages.map(m=>m.subject),['Letter 0','Letter 2']);
+    await call('query',{token,searchDays:0},'POST',400);
+    await call('query',{token,searchDays:31},'POST',400);
+  });
+  await require('./key-lifecycle.cjs')({t,call,query});
+  await require('./custom-source.cjs')({t,call,query,one});
 });
