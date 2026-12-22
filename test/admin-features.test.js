@@ -70,7 +70,7 @@ test('mail, alias, and TOTP records have scoped edit routes', () => {
   assert.match(adminHtml, /class="admin-presence"/);
   assert.match(adminHtml, /id="unmatched-table"/);
   assert.match(adminHtml, /vendor\/lucide\.js\?v=20260809-7/);
-  assert.match(adminHtml, /admin\.js\?v=121-1/);
+  assert.match(adminHtml, /admin\.js\?v=122-1/);
   for (const script of ['expiry','grant-controls','key-editor','source-editor']) {
     assert.ok(adminHtml.includes('/assets/'+script+'.js?v=121-1'));
   }
@@ -93,6 +93,11 @@ test('mail, alias, and TOTP records have scoped edit routes', () => {
   assert.match(adminDesign, /\.admin-avatar/);
   assert.match(adminDesign, /\.inbox-shell/);
   assert.match(adminDesign, /\.modal-backdrop/);
+});
+
+test('saving the login entry navigates to the path confirmed by the server', () => {
+  const entry = admin.slice(admin.indexOf('function setupLoginEntry()'), admin.indexOf('const renderLoginEntry'));
+  assert.match(entry, /const \{loginPath\} = await api\('\/api\/admin\/login-path',[^;]+;\s*location\.replace\(loginPath\);/);
 });
 
 test('admin data-heavy cards paginate without extending the whole page', () => {

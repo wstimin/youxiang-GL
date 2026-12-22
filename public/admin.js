@@ -479,20 +479,17 @@ function setupLoginEntry() {
     event.preventDefault();
     if (submit.disabled) return;
     const pending = path();
-    if (!confirm('保存后旧入口会立即失效，请记下新地址。\n\n'+fullAddress(pending)+'\n\n确认修改？')) return;
+    if (!confirm('保存后旧入口会立即失效，当前页面将自动跳转到以下登录地址。\n\n'+fullAddress(pending)+'\n\n确认修改？')) return;
     saving = true;
     for (const control of form.elements) control.disabled = true;
     try {
-      const result = await api('/api/admin/login-path', {method:'PATCH',body:JSON.stringify({path:pending,previous:current})});
-      state.data.loginPath = result.loginPath;
-      render(result.loginPath);
-      message('已保存，请复制上方地址并更新书签。');
+      const {loginPath} = await api('/api/admin/login-path', {method:'PATCH',body:JSON.stringify({path:pending,previous:current})});
+      location.replace(loginPath);
     } catch(error) {
-      message(error.message,true);
-    } finally {
       saving = false;
       for (const control of form.elements) control.disabled = false;
       submit.disabled = path()===current;
+      message(error.message,true);
     }
   };
   return render;

@@ -1,5 +1,7 @@
 # 多邮箱验证码中心
 
+**[1Panel 安装教程](packaging/1panel.md)** · [Linux 一键部署](#linux-一键部署) · [宝塔安装教程](packaging/baota.md) · [下载安装包](https://github.com/wstimin/youxiang-GL/releases/latest)
+
 [查看整改方案、实施顺序和验收清单](docs/整改方案.md)
 
 这是一个可直接部署到 Linux 服务器的私人邮件与验证码查询系统。公开前台允许多人访问，但每个人必须使用管理员分配的独立查询密钥。单个查询可读取该密钥绑定子邮箱保留期内的邮件（默认 7 天），也可以筛选仍在有效期内的验证码邮件。管理后台、邮箱凭据、未匹配邮件和审计记录仅管理员可访问。外部程序需要独立的 API 密钥，权限由管理员按模块和邮箱分配。
@@ -42,17 +44,17 @@
 - 防火墙开放 TCP `80`、TCP/UDP `443`
 - 服务器可连接 `imap.mail.me.com:993`、`imap.gmail.com:993`、`outlook.office365.com:993`
 
-数据库和 Web 容器没有发布到公网，公网只经过 Caddy 的 `80/443` 端口。
+数据库和 Web 容器不直接对公网开放。Linux 一键部署由 Caddy 接收网站流量，面板部署由面板的网站服务接收。
 
 ## 部署方式
 
 | 入口 | 首次配置 | HTTPS | 后续更新 |
 |---|---|---|---|
 | Linux 一键脚本 | 终端设置管理员，不打开网页向导 | 内置 Caddy | 后台或原部署脚本 |
-| 1Panel v2 本地应用 | 安装应用后访问域名完成网页向导 | 1Panel 网站 | CodeMail 后台 |
-| 宝塔 Docker 编排 | 运行包内安装脚本，访问域名完成网页向导 | 宝塔网站 | CodeMail 后台 |
+| [1Panel v2 本地应用](packaging/1panel.md) | 安装应用后访问域名完成网页向导 | 1Panel 网站 | CodeMail 后台 |
+| [宝塔 Docker 编排](packaging/baota.md) | 运行包内安装脚本，访问域名完成网页向导 | 宝塔网站 | CodeMail 后台 |
 
-从 [GitHub Releases](https://github.com/wstimin/youxiang-GL/releases/latest) 下载对应版本的 `codemail-1panel-vX.Y.Z.tar.gz` 或 `codemail-baota-vX.Y.Z.tar.gz` 和 `SHA256SUMS`。面板服务器请选择对应的独立包，避免内置 Caddy 占用现有网站端口。参见 [1Panel 安装说明](packaging/1panel.md)、[宝塔安装说明](packaging/baota.md)。在工程目录执行 `npm ci`、`npm run package:panels` 可生成两个安装包和校验清单，文件位于 `dist/`。在该目录运行 `sha256sum -c SHA256SUMS` 核验。只需使用其中一种安装方式，不能混用安装目录或数据库。
+从 [GitHub Releases](https://github.com/wstimin/youxiang-GL/releases/latest) 下载对应版本的 `codemail-1panel-vX.Y.Z.tar.gz` 或 `codemail-baota-vX.Y.Z.tar.gz` 和 `SHA256SUMS`。面板服务器请选择对应的独立包，避免内置 Caddy 占用现有网站端口。在工程目录执行 `npm ci`、`npm run package:panels` 可生成两个安装包和校验清单，文件位于 `dist/`。在该目录运行 `sha256sum -c SHA256SUMS` 核验。只需使用其中一种安装方式，不能混用安装目录或数据库。
 
 三种入口都接入[后台更新服务](docs/维护服务.md)，不会自动安装新版本。面板安装需要已安装 Docker Compose v2 的 Linux 主机和 root 权限。面板包只向本机发布端口，域名使用面板配置的 HTTPS 反向代理。安装码位于实际安装目录下的 `config/app.env`，首次建号后网页安装入口关闭，更新不会再次要求建号。
 
@@ -83,7 +85,7 @@ sudo sh /tmp/icloud-hq-deploy.sh
 
 在「安全设置 → 后台登录入口」中输入后缀或点「随机生成」。后缀区分大小写，支持 1 至 64 个汉字、字母、数字、短横线或下划线。请避开 admin、api、assets、health、setup 和 microsoft-callback 等系统路径。输入 `管理入口_8-A` 对应的地址是 `https://code.example.com/管理入口_8-A`。
 
-核对预览后点「保存入口」并确认，再点「复制地址」更新书签。旧地址立即返回 404。修改不会退出已登录设备，正在进行的动态验证码登录需要重新开始。点「恢复默认」再保存可恢复 `/admin/login`。设置保存在数据库中，保留数据库升级时会沿用。
+核对预览后点击「保存入口」并确认。保存成功后，浏览器会自动打开新的登录页，请将新地址加入书签。要恢复 `/admin/login`，点击「恢复默认」再保存。
 
 忘记地址时，在 Web 容器内运行 `node src/login-entry.js show`。在 Linux 一键安装目录下也可用以下命令，按需要选一条执行。
 
