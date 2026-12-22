@@ -92,7 +92,7 @@
             <div id="mail-placeholder" class="public-tool-placeholder">
               <span class="public-placeholder-icon public-symbol-icon" aria-hidden="true">🔢</span>
               <strong>等待接收验证码</strong>
-              <span>输入查询密钥后，最新有效验证码会显示在这里。</span>
+              <span>输入查询密钥后自动接收，新验证码最多显示 1 分钟。</span>
             </div>
             <div id="single-code-result" class="single-code-result hidden" aria-live="polite"></div>
             <section id="mail-list-pane" class="public-message-pane hidden">
@@ -125,7 +125,7 @@
             <div class="form-group field">
               <label for="mail-batch-tokens">邮箱 / 密钥列表（每行一个）</label>
               <textarea id="mail-batch-tokens" name="tokens" rows="7" autocomplete="off" spellcheck="false" required placeholder="每行粘贴一个 cv_ 查询密钥或邮箱--密钥"></textarea>
-              <div class="field-tools batch-field-tools"><small><span id="mail-batch-count">0</span> 个密钥，每批 50 个</small><small>每 15 秒自动刷新</small></div>
+              <div class="field-tools batch-field-tools"><small><span id="mail-batch-count">0</span> 个密钥，每批 50 个</small><small>持续接收，每条最多显示 5 分钟</small></div>
             </div>
             <div class="form-row batch-form-row">
               <div class="form-group field"><label for="mail-batch-keyword">关键词（可选）</label><input id="mail-batch-keyword" placeholder="code"></div>
@@ -214,6 +214,7 @@
   <div id="toast" class="toast hidden" role="status"></div>
   <script src="/assets/vendor/lucide.js?v=20260809-7"></script>
   <script src="/assets/totp-tools.js?v=120-2"></script>
-  <script src="/assets/query.js?v=120-3"></script>
+  <script src="/assets/code-display.js?v=124-1"></script>
+  <script src="/assets/query.js?v=124-1"></script>
 </body>
 </html>

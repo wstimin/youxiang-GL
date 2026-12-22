@@ -28,6 +28,7 @@ const adminAllowedIps = new Set(String(process.env.ADMIN_ALLOWED_IPS || '')
   .split(',').map((item) => item.trim()).filter(Boolean));
 const rateBuckets = new Map();
 const { registerLoginEntry, checkLoginEntry } = require('./login-entry');
+const codeWatch = require('./code-watch').createCodeWatch();
 const { expiryDate } = require('../public/expiry');
 const { mailProviders, createAlias } = require('./mailboxes');
 
@@ -393,6 +394,7 @@ app.get('/', async (_req, res) => {
     : '';
   res.type('html').send(homepage.replace('<!-- mail-purchase -->', () => button));
 });
+codeWatch.register(app, normalizePublicToken, noStore);
 app.post('/api/query', async (req, res, next) => {
   noStore(res);
   const ip = extractClientIp(req);
@@ -1518,6 +1520,7 @@ async function start() {
   await initDatabase();
   await ensureAdmin();
   await cleanExpired();
+  codeWatch.listen();
   setInterval(() => cleanExpired().catch(console.error), 60 * 60 * 1000).unref();
   setInterval(() => {
     const now = Date.now();

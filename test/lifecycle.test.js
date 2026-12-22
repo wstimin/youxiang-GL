@@ -64,6 +64,8 @@ test('mail lifecycle in isolated PostgreSQL', async t => {
     }
   };
   const sync = days => syncFolder(client, { id: 1, backfill_days: days }, { path: 'INBOX' }, aliases);
+  const signals = [];
+  const unsubscribe = await db.listen('codemail_code', payload => signals.push(payload));
   await sync();
   for (const uid of [1, 2]) {
     const raw = 'From: team@example.test\r\nTo: a@example.test\r\nSubject: Project' + uid +
@@ -73,6 +75,9 @@ test('mail lifecycle in isolated PostgreSQL', async t => {
     await sync();
   }
   await sync(7);
+  const tag = require('../src/code-watch').watchTag(digest(token));
+  assert.deepEqual(signals,[tag,tag], 'backfill must not notify twice for the same mail');
+  await unsubscribe();
   await initDatabase();
   assert.equal((await one('SELECT count(*)::int AS n FROM mail_messages')).n, 2);
   messages.push({ uid: 3 });

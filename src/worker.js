@@ -11,6 +11,7 @@ const { pool, initDatabase, decrypt, encrypt, cleanExpired, updateRuntimeStatus,
 const { extractBodyText, extractCode, recipientAddresses, findAlias } = require('./extract');
 
 const { settings, checkRelease } = require('./operations');
+const { watchTag } = require('./code-watch');
 const codeTtlMinutes = Math.max(1, Math.min(60, Number(process.env.CODE_TTL_MINUTES || 10)));
 const maxMessageBytes = Math.max(64 * 1024, Number(process.env.MAX_MESSAGE_BYTES || 1024 * 1024));
 let mailRetentionDays = Math.max(1, Math.min(30, Number(process.env.MAIL_RETENTION_DAYS || 7)));
@@ -116,11 +117,14 @@ async function processMessage(account, folder, message, aliases, uidValidity) {
   const extracted = expiresAt <= new Date() ? null : mapped?.code ? {code:mapped.code,confidence:100} : extractCode(subject, bodyText, '');
 
   return transaction(async db => {
+    let notifyTag;
     if (alias) {
       const live = await db.query(
-        `SELECT id FROM aliases WHERE id=$1 AND mail_account_id=$2 AND address=$3 AND enabled
+        `SELECT id, token_digest, (token_expires_at IS NULL OR token_expires_at>NOW()) AS active
+         FROM aliases WHERE id=$1 AND mail_account_id=$2 AND address=$3 AND enabled
          AND (bound_since IS NULL OR bound_since <= $4) FOR SHARE`, [alias.id, account.id, alias.address, receivedAt]);
       if (!live.rowCount) throw new Error('收件地址已变更，将重新同步');
+      if (extracted && live.rows[0].active) notifyTag = watchTag(live.rows[0].token_digest);
     }
     const storedMessage = await db.query(
       `INSERT INTO mail_messages(
@@ -152,6 +156,9 @@ async function processMessage(account, folder, message, aliases, uidValidity) {
     );
 
     const stored = storedMessage.rows[0];
+    if (stored.inserted && notifyTag) {
+      await db.query("SELECT pg_notify('codemail_code', $1)", [notifyTag]);
+    }
     if (stored.inserted && account.reconciliation) {
       await db.query('INSERT INTO reconciliation_items(batch_id,message_id,alias_id) VALUES($1,$2,$3)',
         [account.reconciliation.id,stored.id,stored.alias_id]);

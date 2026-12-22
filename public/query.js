@@ -118,6 +118,10 @@ let mailBatchRefreshTimer;
 let activeMailBatchTokens = [];
 let activeBatchKeyword = '';
 let mailBatchRefreshInFlight = false;
+let displayedBatch = [];
+const displayCodes = tabCodeDisplay();
+let codeWatch;
+let codeUpdateTimer;
 let activeBatchInboxTokens = [];
 let batchInboxSearchTimer;
 let batchInboxInFlight = false;
@@ -145,19 +149,21 @@ async function copyCode(code, message) {
   showToast(message);
 }
 
-async function request(url, body) {
+async function request(url, body, signal = AbortSignal.timeout?.(20000)) {
   const response = await fetch(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
-    cache: 'no-store'
+    cache: 'no-store',
+    signal
   });
-  const data = await response.json();
+  const data = await response.json().catch(() => null);
   if (!response.ok) {
-    const error = new Error(data.error || '操作失败');
+    const error = new Error(data?.error || '操作失败');
     error.status = response.status;
     throw error;
   }
+  if (!data) throw new Error('服务器响应异常');
   return data;
 }
 
@@ -213,6 +219,10 @@ function setRefreshLabel(state = mailState) {
   mailLastRefresh.textContent = state.lastRefreshAt ? formatSyncLabel(state.lastRefreshAt) : '尚未更新';
 }
 
+function remainingLabel(seconds) {
+  return `剩余 ${Math.floor(seconds/60)}:${String(seconds%60).padStart(2,'0')}`;
+}
+
 function updateTimers() {
   const codeState = mailStates.code;
   if (codeState.expiresAt) {
@@ -220,9 +230,10 @@ function updateTimers() {
     if (left <= 0) renderSingleCodeResult(null, codeState.mailbox);
     else {
       const label = singleCodeResult.querySelector('[data-expiry]');
-      if (label) label.textContent = `剩余 ${Math.floor(left/60)}:${String(left%60).padStart(2,'0')}`;
+      if (label) label.textContent = remainingLabel(left);
     }
   }
+  updateBatchTimers();
   const single = inboxWorkspace.dataset.view === 'mail';
   refreshCurrentViewButton.hidden = !single && inboxWorkspace.dataset.view !== 'totp';
   refreshCurrentViewButton.disabled = single && (!mailState.resultsVisible || mailState.loading);
@@ -236,12 +247,92 @@ function updateTimers() {
 function scheduleMailRefresh(seconds = mailState.mailbox?.refreshAfterSeconds || 60, state = mailState) {
   if (state !== mailState) return;
   clearTimeout(mailRefreshTimer);
-  if (state.token && state.resultsVisible && inboxWorkspace.dataset.view === 'mail') {
-    state.refreshAt = Date.now()+Math.max(30,seconds)*1000;
-    mailRefreshTimer = setTimeout(() => pollForNewMail(seconds, state), Math.max(30,seconds)*1000);
+  if (state.token && state.resultsVisible && inboxWorkspace.dataset.view === 'mail' &&
+      (state.filter !== 'code' || !document.hidden)) {
+    const delay = state.filter === 'code' ? 15000 : Math.max(30,seconds)*1000;
+    state.refreshAt = Date.now()+delay;
+    mailRefreshTimer = setTimeout(() => pollForNewMail(seconds, state), delay);
   }
+  syncCodeWatch();
   updateTimers();
 }
+
+function queueCodeUpdate() {
+  if (codeUpdateTimer) return;
+  codeUpdateTimer = setTimeout(() => {
+    codeUpdateTimer = null;
+    if (!codeWatch) return;
+    if (codeWatch.batch) {
+      if (mailBatchRefreshInFlight) return queueCodeUpdate();
+      refreshMailBatch();
+    } else {
+      if (mailState.loading || mailRefreshInFlight || mailState.searchTimer) return queueCodeUpdate();
+      pollForNewMail();
+    }
+  }, 200);
+}
+
+function stopCodeWatch() {
+  clearTimeout(codeUpdateTimer);
+  codeUpdateTimer = null;
+  codeWatch?.controller.abort();
+  codeWatch = null;
+}
+
+async function listenForCodes(watch, tokens) {
+  let retry = 1000;
+  while (watch === codeWatch) {
+    const controller = new AbortController();
+    const abort = () => controller.abort();
+    const timeout = setTimeout(abort, 28000);
+    watch.controller.signal.addEventListener('abort', abort);
+    try {
+      const result = await request('/api/query/watch', {tokens}, controller.signal);
+      if (watch !== codeWatch) return;
+      if (result.changed) queueCodeUpdate();
+      retry = 1000;
+    } catch (error) {
+      if (watch !== codeWatch) return;
+      if (error.status === 401) { queueCodeUpdate(); return; }
+      await new Promise(resolve => setTimeout(resolve, retry));
+      retry = Math.min(retry * 2, 15000);
+    } finally {
+      clearTimeout(timeout);
+      watch.controller.signal.removeEventListener('abort', abort);
+    }
+  }
+}
+
+function hasBatchReceivers() {
+  return displayedBatch.some(item => item.status === 'waiting' || item.status === 'received');
+}
+
+function syncCodeWatch() {
+  const view = inboxWorkspace.dataset.view;
+  const batch = view === 'batch';
+  const source = batch ? (hasBatchReceivers() && activeMailBatchTokens) :
+    view === 'mail' && mailState.filter === 'code' && mailState.resultsVisible ? mailState.token : null;
+  if (!source || !source.length || document.hidden) return stopCodeWatch();
+  if (codeWatch?.source === source) return;
+  stopCodeWatch();
+  codeWatch = {source,batch,controller:new AbortController()};
+  const tokens = batch ? source : [source];
+  // Keep connections available for normal requests on HTTP/1.1 proxies.
+  const keys = [...new Set(tokens.map(value => value.match(/(?:^|--)\s*(cv_[\w-]{17,197})$/)?.[1]).filter(Boolean))];
+  const size = keys.some(key => key.length > 60) ? 150 : 500;
+  for (const group of splitQueryTokens(keys,size).slice(0,3)) listenForCodes(codeWatch,group);
+}
+
+document.addEventListener('visibilitychange', () => {
+  updateTimers();
+  if (inboxWorkspace.dataset.view === 'batch') scheduleBatchRefresh();
+  else if (inboxWorkspace.dataset.view === 'mail' && mailState.filter === 'code') scheduleMailRefresh();
+  if (!document.hidden && codeWatch) queueCodeUpdate();
+});
+window.addEventListener('pagehide', stopCodeWatch);
+window.addEventListener('pageshow', event => {
+  if (event.persisted) { syncCodeWatch(); queueCodeUpdate(); }
+});
 
 function mailFilters(state) {
   return {
@@ -268,6 +359,7 @@ async function pollForNewMail(refreshSeconds = 60, state = mailState) {
       ...mailFilters(state)
     });
     if (token !== state.token || requestId !== state.requestId) return;
+    if (state.filter === 'code' && (document.hidden || state !== mailState || inboxWorkspace.dataset.view !== 'mail')) return;
     updateMailbox(data, state);
     state.error = '';
     if (mailState===state) mailErrorBox.textContent='';
@@ -315,10 +407,9 @@ function setPublicView(view) {
   }
   for (const group of document.querySelectorAll('[data-mode-group]')) group.classList.toggle('hidden',group.dataset.modeGroup!==primaryPanel);
   clearTimeout(mailBatchRefreshTimer);
-  if (view==='batch' && activeMailBatchTokens.length && mailBatchResultBox.innerHTML) {
-    mailBatchRefreshTimer = setTimeout(() => refreshMailBatch(), 15000);
-  }
   scheduleMailRefresh();
+  if (view==='batch') scheduleBatchRefresh();
+  if (codeWatch) queueCodeUpdate();
 }
 
 function leaveSingleView() {
@@ -415,15 +506,18 @@ function renderMessageItem(message) {
 }
 
 function renderSingleCodeResult(message, mailbox) {
-  const received = Boolean(message?.code && Date.parse(message.expiresAt)>Date.now());
+  [message] = displayCodes([message], 'single');
+  const received = Boolean(message);
   const state = mailStates.code;
-  state.expiresAt = received ? Date.parse(message.expiresAt) : 0;
+  if (state.displayedId === (message?.id ?? null)) return;
+  state.displayedId = message?.id ?? null;
+  state.expiresAt = message?.displayUntil || 0;
   singleCodeState.className = `batch-inbox-state ${received ? 'ready' : 'empty'}`;
   singleCodeState.innerHTML = `<span></span>${received ? '已收到' : '等待中'}`;
   if (!received) {
     singleCodeResult.innerHTML = `<div class="single-code-card waiting-code">
       <span class="public-spinner" aria-hidden="true"></span><strong>等待新验证码</strong>
-      <small>收到后会自动显示，也可以点击右上角刷新。</small></div>`;
+      <small>收到后自动显示，最多保留 1 分钟。</small></div>`;
     return;
   }
   singleCodeResult.innerHTML = `<section class="single-code-card">
@@ -611,12 +705,51 @@ function mailBatchStatus(item) {
   return '<span class="batch-status invalid"><span></span>密钥无效</span>';
 }
 
+function renderBatchRow(item) {
+  return `<section class="batch-result-row batch-${item.status}">
+      <div class="batch-result-identity"><span class="batch-row-index">${item.index + 1}</span><div><strong>${escapeHtml(item.address || `查询项 ${item.index + 1}`)}</strong><small data-batch-expiry>${item.address ? '验证码对应邮箱' : '独立查询密钥'}</small></div></div>
+      <div class="batch-result-state">${mailBatchStatus(item)}</div>
+      <div class="batch-result-code">${item.message ? `<strong>${escapeHtml(item.message.code)}</strong><small>发件人：${escapeHtml(item.message.sender || '未知发件人')}</small>` : `<strong>------</strong><small>${item.status === 'invalid_format' ? '请使用 cv_ 密钥或邮箱--密钥格式' : item.status === 'invalid' ? '查询密钥不存在或已失效' : activeBatchKeyword ? '暂无匹配的有效验证码' : '等待最新验证码'}</small>`}</div>
+      <div class="batch-result-action">${item.message ? `<button class="btn btn-secondary btn-icon" type="button" data-copy-batch-code="${item.index}" title="复制验证码" aria-label="复制验证码"><i data-lucide="copy" class="icon"></i></button>` : ''}</div>
+    </section>`;
+}
+
+function updateBatchTimers() {
+  if (!displayedBatch.length) return;
+  const now = Date.now();
+  let expired = false;
+  for (const item of displayedBatch) {
+    if (!item.message) continue;
+    const left = Math.ceil((item.message.displayUntil - now) / 1000);
+    if (left <= 0) expired = true;
+    else if (inboxWorkspace.dataset.view === 'batch') item.label.textContent = remainingLabel(left);
+  }
+  if (expired) renderMailBatch({results:displayedBatch});
+}
+
 function renderMailBatch(data) {
-  const received = data.results.filter((item) => item.status === 'received').length;
-  const waiting = data.results.filter((item) => item.status === 'waiting').length;
-  const invalid = data.results.filter((item) => item.status === 'invalid' || item.status === 'invalid_format').length;
-  const refreshSeconds = Number(data.refreshAfterSeconds || 15);
-  const previousScrollTop = mailBatchResultBox.querySelector('.batch-result-scroll')?.scrollTop || 0;
+  const codes = displayCodes(data.results.map(item => item.message), 'batch');
+  const rows = data.results.map(({index,address,status},i) => ({
+    index,address,status:status==='received' && !codes[i] ? 'waiting' : status,message:codes[i]
+  }));
+  const received = rows.filter(item => item.status === 'received').length;
+  const waiting = rows.filter(item => item.status === 'waiting').length;
+  const invalid = rows.length - received - waiting;
+  const reset = !displayedBatch.length || displayedBatch.length !== rows.length;
+  if (reset) mailBatchResultBox.innerHTML = `<div class="batch-result-scroll"><div class="batch-result-list"></div></div>`;
+  const list = mailBatchResultBox.querySelector('.batch-result-list');
+  let changed = reset;
+  for (const [i,item] of rows.entries()) {
+    const old = displayedBatch[i];
+    if (reset) list.insertAdjacentHTML('beforeend',renderBatchRow(item));
+    else if (old.status !== item.status || old.address !== item.address || old.message?.id !== item.message?.id) {
+      list.children[i].outerHTML = renderBatchRow(item);
+      changed = true;
+    }
+    if (item.message) item.label = list.children[i].querySelector('[data-batch-expiry]');
+  }
+  displayedBatch = rows;
+  if (!changed) return;
   mailBatchPlaceholder.classList.add('hidden');
   mailBatchToolbar.classList.remove('hidden');
   mailBatchResultBox.classList.remove('hidden');
@@ -625,46 +758,47 @@ function renderMailBatch(data) {
       <div class="batch-summary-stat waiting"><span class="batch-summary-icon"><i data-lucide="clock-3" class="icon"></i></span><span><small>等待中</small><strong>${waiting}</strong></span></div>
       <div class="batch-summary-stat invalid"><span class="batch-summary-icon"><i data-lucide="circle-alert" class="icon"></i></span><span><small>无效</small><strong>${invalid}</strong></span></div>
     </div>
-    <button id="refresh-mail-batch" class="btn btn-primary batch-refresh-button${waiting ? ' is-auto-refreshing' : ''}" type="button" title="立即刷新并继续自动接收"><i data-lucide="refresh-cw" class="icon"></i><span>自动刷新</span></button>`;
-  mailBatchResultBox.innerHTML = `<div class="batch-result-scroll"><div class="batch-result-list">${data.results.map((item) => `<section class="batch-result-row batch-${item.status}">
-      <div class="batch-result-identity"><span class="batch-row-index">${item.index + 1}</span><div><strong>${escapeHtml(item.address || `查询项 ${item.index + 1}`)}</strong><small>${item.address ? '验证码对应邮箱' : '独立查询密钥'}</small></div></div>
-      <div class="batch-result-state">${mailBatchStatus(item)}</div>
-      <div class="batch-result-code">${item.message ? `<strong>${escapeHtml(item.message.code)}</strong><small>发件人：${escapeHtml(item.message.sender || '未知发件人')}</small>` : `<strong>------</strong><small>${item.status === 'invalid_format' ? '请使用 cv_ 密钥或邮箱--密钥格式' : item.status === 'invalid' ? '查询密钥不存在或已失效' : activeBatchKeyword ? '暂无匹配的有效验证码' : '等待最新验证码'}</small>`}</div>
-      <div class="batch-result-action">${item.message ? `<button class="btn btn-secondary btn-icon" type="button" data-copy-batch-code="${item.index}" title="复制验证码" aria-label="复制验证码"><i data-lucide="copy" class="icon"></i></button>` : ''}</div>
-    </section>`).join('')}</div></div>`;
-  const resultScroll = mailBatchResultBox.querySelector('.batch-result-scroll');
-  resultScroll.scrollTop = Math.min(previousScrollTop, Math.max(0, resultScroll.scrollHeight - resultScroll.clientHeight));
-  mailBatchResultBox.querySelectorAll('[data-copy-batch-code]').forEach((button) => button.addEventListener('click', () => {
-    const item = data.results[Number(button.dataset.copyBatchCode)];
-    if (item?.message) copyCode(item.message.code, '验证码已复制');
-  }));
+    <button id="refresh-mail-batch" class="btn btn-primary batch-refresh-button${waiting || received ? ' is-auto-refreshing' : ''}" type="button" title="立即刷新并继续自动接收"><i data-lucide="refresh-cw" class="icon"></i><span>自动刷新</span></button>`;
   mailBatchToolbar.querySelector('#refresh-mail-batch').addEventListener('click', refreshMailBatch);
+  updateBatchTimers();
   renderIcons();
+}
+
+mailBatchResultBox.addEventListener('click', event => {
+  const button = event.target.closest('[data-copy-batch-code]');
+  if (!button) return;
+  const message = displayedBatch[Number(button.dataset.copyBatchCode)]?.message;
+  if (!message || message.displayUntil <= Date.now()) return updateBatchTimers();
+  copyCode(message.code, '验证码已复制').catch(() => showToast('复制失败，请手动复制'));
+});
+
+function scheduleBatchRefresh() {
   clearTimeout(mailBatchRefreshTimer);
-  if (waiting && inboxWorkspace.dataset.view === 'batch') mailBatchRefreshTimer = setTimeout(() => refreshMailBatch(), refreshSeconds * 1000);
+  if (inboxWorkspace.dataset.view !== 'batch') return;
+  if (document.hidden || !hasBatchReceivers()) {
+    stopCodeWatch();
+    return;
+  }
+  syncCodeWatch();
+  mailBatchRefreshTimer = setTimeout(() => refreshMailBatch(), 15000);
 }
 
 async function refreshMailBatch() {
   if (mailBatchRefreshInFlight || !activeMailBatchTokens.length) return;
+  const tokens = activeMailBatchTokens;
   mailBatchRefreshInFlight = true;
   const refreshButton = mailBatchToolbar.querySelector('#refresh-mail-batch');
-  if (refreshButton) {
-    refreshButton.disabled = true;
-    refreshButton.classList.add('is-refreshing');
-  }
+  if (refreshButton) refreshButton.disabled = true;
   mailBatchErrorBox.textContent = '';
   try {
-    renderMailBatch(await requestBatchTokens('/api/query/batch', activeMailBatchTokens, { keyword: activeBatchKeyword }));
+    const data = await requestBatchTokens('/api/query/batch', tokens, { keyword: activeBatchKeyword });
+    if (tokens === activeMailBatchTokens && !document.hidden && inboxWorkspace.dataset.view === 'batch') renderMailBatch(data);
   } catch (error) {
-    clearTimeout(mailBatchRefreshTimer);
-    mailBatchErrorBox.textContent = error.message;
+    if (tokens === activeMailBatchTokens) mailBatchErrorBox.textContent = error.message;
   } finally {
     mailBatchRefreshInFlight = false;
-    const currentRefreshButton = mailBatchToolbar.querySelector('#refresh-mail-batch');
-    if (currentRefreshButton) {
-      currentRefreshButton.disabled = false;
-      currentRefreshButton.classList.remove('is-refreshing');
-    }
+    if (refreshButton) refreshButton.disabled = false;
+    if (tokens === activeMailBatchTokens) scheduleBatchRefresh();
   }
 }
 
@@ -1013,6 +1147,7 @@ mailForm.addEventListener('submit',async event=>{
 });
 
 function clearSingleMailbox() {
+  stopCodeWatch();
   clearTimeout(mailRefreshTimer);
   for (const filter of ['code','all']) {
     clearTimeout(mailStates[filter].searchTimer);
@@ -1104,10 +1239,15 @@ mailBatchForm.addEventListener('submit', async (event) => {
   const button = mailBatchForm.querySelector('[type="submit"]');
   button.disabled = true;
   clearTimeout(mailBatchRefreshTimer);
+  stopCodeWatch();
+  displayedBatch = [];
+  mailBatchToolbar.classList.add('hidden');
+  mailBatchResultBox.replaceChildren();
   activeMailBatchTokens = tokens;
   activeBatchKeyword = document.querySelector('#mail-batch-keyword').value.trim();
   try {
     renderMailBatch(await requestBatchTokens('/api/query/batch', tokens, { keyword: activeBatchKeyword }));
+    scheduleBatchRefresh();
   } catch (error) {
     activeMailBatchTokens = [];
     mailBatchErrorBox.textContent = error.message;
