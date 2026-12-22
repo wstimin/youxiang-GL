@@ -53,7 +53,7 @@ form.addEventListener('submit', async (event) => {
       loginCopy.textContent = '密码验证成功，请完成动态验证码验证';
       document.querySelector('#totp').focus();
     } else {
-      location.replace('/admin');
+      location.reload();
     }
   } catch (error) {
     errorBox.textContent = error.message;

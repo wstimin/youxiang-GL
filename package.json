@@ -1,6 +1,6 @@
 {
   "name": "icloud-code-vault",
-  "version": "1.2.2",
+  "version": "1.2.3",
   "private": true,
   "description": "Private multi-provider verification-code inbox for authorized mailboxes",
   "main": "src/server.js",

@@ -14,12 +14,22 @@ module.exports=async ({t,call,query,server})=>{
   const initial='/admin/login',manual='/管理入口_8-A';
   const admin={headers:{Cookie:'cv_session=session'}};
   const login='/api/admin/login';
+  async function expectEntry(path,options,signedIn) {
+    const response=await request(path,options);
+    assert.equal(response.status,200);
+    assert.match(response.headers.get('cache-control'),/no-store/);
+    assert.match(response.headers.get('vary'),/Cookie/);
+    const html=await response.text();
+    assert.equal(html.includes('class="admin-shell"'),signedIn);
+    assert.equal(html.includes('id="login-form"'),!signedIn);
+  }
   const password=randomBytes(16).toString('hex');
   const creds={email:'admin@example.test',password};
   await query('UPDATE users SET password_hash=$1,totp_secret_encrypted=NULL WHERE id=1',[await hashPassword(password)]);
   await t.test('entry requires a valid administrator session, CSRF, and a non-reserved single segment',async()=>{
-    assert.equal((await request(initial)).status,200);
-    assert.equal((await request('/admin',admin)).status,200);
+    await expectEntry(initial,{},false);
+    await expectEntry(initial,admin,true);
+    assert.equal((await request('/admin',admin)).status,404);
     const edit={method:'PATCH',body:JSON.stringify({path:manual,previous:initial}),headers:{'Content-Type':'application/json'}};
     assert.equal((await request('/api/'+entry,edit)).status,401);
     assert.equal((await request('/api/'+entry,{...edit,headers:{...edit.headers,...admin.headers}})).status,403);
@@ -43,10 +53,11 @@ module.exports=async ({t,call,query,server})=>{
       assert.equal(res.status,200);
       assert.ok(!(await res.text()).includes(manual));
     }
-    const page=await request(manual);
-    assert.equal(page.status,200);
-    assert.match(page.headers.get('cache-control'),/no-store/);
-    assert.equal((await request('/admin',admin)).status,200);
+    await expectEntry(manual,{},false);
+    await expectEntry(manual,admin,true);
+    await expectEntry(manual,{headers:{Cookie:'cv_session=expired'}},false);
+    assert.equal((await request(initial,admin)).status,404);
+    assert.equal((await request('/admin',admin)).status,404);
     assert.equal((await post(login,creds)).status,404);
     assert.equal((await post(login,{...creds,loginPath:initial})).status,404);
     assert.equal((await post(login,{...creds,loginPath:manual})).status,200);
@@ -69,7 +80,10 @@ module.exports=async ({t,call,query,server})=>{
     const logged=await check(newer,next.challenge);
     assert.equal(logged.status,200);
     assert.match(logged.headers.get('set-cookie'),/cv_session=/);
+    await expectEntry(newer,{headers:{Cookie:logged.headers.get('set-cookie').split(';')[0]}},true);
+    await expectEntry(newer,admin,true);
     assert.equal((await call('admin/logout',{},'POST')).loginPath,newer);
+    await expectEntry(newer,admin,false);
     assert.equal((await request('/admin',admin)).status,404);
     assert.equal(await command(['reset']),initial);
     assert.equal((await request(newer)).status,404);

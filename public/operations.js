@@ -36,8 +36,7 @@ async function loadOperations(name) {
       </form></div>
     <div class="card"><div class="card-header"><h3>系统更新</h3><button type="button" class="btn btn-secondary">检查更新</button></div>
       <div class="ops-panel"><div id="release-status"></div>
-      <div id="maintenance" aria-live="polite"></div>
-      <ol><li>核对发布说明、镜像摘要、剩余空间及数据库兼容性。</li><li>备份数据库和配置，验证能在隔离环境恢复。</li><li>更新应用，检查网页、数据库、收信进程及同步进度。</li><li>出现异常时暂停更新，按版本兼容性回退并复核邮件。</li></ol></div></div>`;
+      <div id="maintenance" aria-live="polite"></div></div></div>`;
   renderMaintenance(config);
   section.querySelector('form').onsubmit = async event => {
     event.preventDefault();
@@ -67,7 +66,7 @@ function updateApproval(config) {
   if (isPending(jobs[0])) return '已有维护任务正在执行，请等待该任务结束。';
   if (!executor) return '主机维护执行服务未连接，当前仅可检查版本。';
   if (!config.available || config.check_error || executor.from !== version || executor.version !== release_version) {
-    return executor.automatic ? '主机正在核对正式版本、平台和镜像摘要，请稍后重试。' : '安装更新前需由主机管理员核准版本和镜像摘要。';
+    return executor.automatic ? '正在自动检查版本和镜像兼容性。' : '安装更新前需由主机管理员核准版本和镜像摘要。';
   }
   return '';
 }
@@ -77,24 +76,37 @@ function updateDialog() {
   return modalRoot.querySelector('.update-dialog');
 }
 
-function showUpdate(dialog, title, text, { busy = false, body = '', action, label, dismiss = '关闭' } = {}) {
+function showUpdate(dialog, title, text, { body = '', action, label, dismiss = '关闭' } = {}) {
   if (!dialog?.isConnected) return;
-  dialog.innerHTML = `<h3>${escapeHtml(title)}</h3><p>${escapeHtml(text)}</p>
-    ${busy ? '<progress aria-label="正在处理"></progress>' : ''}${body}
+  dialog.innerHTML = `<h3>${escapeHtml(title)}</h3><p>${escapeHtml(text)}</p>${body}
     <div class="form-actions"><button type="button" class="btn btn-secondary">${dismiss}</button>
       ${action ? `<button type="button" class="btn btn-primary">${label}</button>` : ''}</div>`;
   dialog.querySelector('.btn-secondary').onclick = closeModal;
   if (action) dialog.querySelector('.btn-primary').onclick = action;
 }
 
-function showRelease(dialog, config, attempt = 0) {
+function showProgress(dialog, title, text, percent, dismiss = '后台运行') {
+  if (!dialog?.isConnected) return;
+  if (!dialog.querySelector('progress')) {
+    showUpdate(dialog, title, '', {dismiss, body:
+      '<div class="update-meter"><progress max="100" aria-label="阶段进度"></progress><strong></strong></div>'});
+  }
+  const bar = dialog.querySelector('progress');
+  dialog.querySelector('h3').textContent = title;
+  dialog.querySelector('p').textContent = text;
+  dialog.querySelector('.btn-secondary').textContent = dismiss;
+  bar.value = percent;
+  dialog.querySelector('.update-meter strong').textContent = percent + '%';
+}
+
+function showRelease(dialog, config) {
   const { version, release_version, release_note, check_error, jobs } = config;
   if (isPending(jobs[0]) && jobs[0].operation === 'upgrade') {
     followMaintenance(jobs[0], dialog);
     return;
   }
   if (check_error) {
-    showUpdate(dialog, '暂时无法确认新版本', check_error, { label:'重新检查', action:checkForUpdates });
+    showUpdate(dialog, '检查更新失败', check_error, { label:'重新检查', action:checkForUpdates });
     return;
   }
   if (!config.available) {
@@ -103,26 +115,11 @@ function showRelease(dialog, config, attempt = 0) {
   }
   const reason = updateApproval(config);
   const body = `${release_note ? `<pre>${escapeHtml(release_note)}</pre>` : ''}
-    <p class="update-note">${escapeHtml(reason || '安装前会备份数据并验证恢复。切换服务时会短暂中断，更新成功后页面将自动刷新。')}</p>`;
-  const pending = reason && config.executor?.automatic && !isPending(jobs[0]) && jobs[0]?.status !== 'maintenance';
-  if (pending && attempt < 12) {
-    setTimeout(async () => {
-      if (!dialog.isConnected) return;
-      try {
-        const fresh = await api('/api/admin/system');
-        if (!dialog.isConnected) return;
-        renderMaintenance(fresh);
-        showRelease(dialog, fresh, attempt + 1);
-      } catch (error) {
-        showUpdate(dialog, '无法核对镜像', error.message, { label:'重新检查', action:checkForUpdates });
-      }
-    }, 3000);
-    if (attempt) return;
-  }
+    <p class="update-note">${escapeHtml(reason || '系统会自动备份并验证数据。更新期间服务会短暂中断，完成后页面自动刷新。')}</p>`;
   showUpdate(dialog, '发现新版本 v' + release_version, '当前版本 v' + version, {
-    body, dismiss: reason ? '关闭' : '稍后再说', label: pending ? '重新核对' : '立即更新',
-    action: pending ? checkForUpdates : reason ? null : async () => {
-      showUpdate(dialog, '正在提交更新', '目标版本 v' + release_version, { busy:true });
+    body, dismiss: reason ? '关闭' : '稍后再说', label:'立即更新',
+    action: reason ? null : async () => {
+      showProgress(dialog, '正在更新至 v' + release_version, '正在提交更新任务…', 0);
       try {
         await submitMaintenance('upgrade', release_version, dialog);
       } catch (error) {
@@ -134,19 +131,46 @@ function showRelease(dialog, config, attempt = 0) {
 
 async function checkForUpdates() {
   const dialog = updateDialog();
-  showUpdate(dialog, '正在检查更新', '正在获取最新稳定版本和发布说明…', { busy:true });
+  if (watchedJob?.operation === 'upgrade') {
+    watchedJob.dialog = dialog;
+    showProgress(dialog, '正在更新至 v' + watchedJob.target, watchedJob.text, watchedJob.percent);
+    return;
+  }
+  showProgress(dialog, '正在检查更新', '正在获取最新稳定版本和发布说明…', 10, '关闭');
   try {
-    await api('/api/admin/system/check', { method:'POST' });
-    let config = await api('/api/admin/system');
-    // Another administrator or the worker may already be checking the same release.
-    for (let i = 0; config.check_error === '正在检查' && i < 10 && dialog.isConnected; i++) {
-      await new Promise(resolve => setTimeout(resolve, 1200));
-      config = await api('/api/admin/system');
-    }
-    renderMaintenance(config);
-    if (dialog.isConnected) showRelease(dialog, config);
+    await api('/api/admin/system/check', { method:'POST', signal:AbortSignal.timeout(15000) });
+    if (dialog.isConnected) await prepareRelease(dialog, await api('/api/admin/system', {signal:AbortSignal.timeout(12000)}));
   } catch (error) {
     showUpdate(dialog, '检查更新失败', error.message, { label:'重新检查', action:checkForUpdates });
+  }
+}
+
+// The host checks the published image on its own timer. Poll its status without
+// restarting the release check or enabling an unapproved installation.
+async function prepareRelease(dialog, config) {
+  const deadline = Date.now() + 90000;
+  while (dialog.isConnected) {
+    renderMaintenance(config);
+    const {jobs, executor, check_error, available, version, release_version} = config;
+    const checking = check_error === '正在检查';
+    const waiting = available && !check_error && executor?.automatic &&
+      (executor.from !== version || executor.version !== release_version);
+    if ((!checking && !waiting) || isPending(jobs[0]) || jobs[0]?.status === 'maintenance') {
+      return showRelease(dialog, config);
+    }
+    if (Date.now() >= deadline) {
+      showUpdate(dialog, '检查更新超时', '请检查维护服务和服务器到 GitHub、镜像仓库的网络连接。', {label:'重新检查', action:checkForUpdates});
+      return;
+    }
+    showProgress(dialog, '正在检查更新', checking ? '正在获取最新稳定版本…' : '正在确认 v' + release_version + ' 的镜像与系统兼容性…', checking ? 10 : 60, '关闭');
+    await new Promise(resolve => setTimeout(resolve, 2500));
+    if (!dialog.isConnected) return;
+    try {
+      config = await api('/api/admin/system', {signal:AbortSignal.timeout(12000)});
+    } catch (error) {
+      showUpdate(dialog, '检查更新失败', error.message, {label:'重新检查', action:checkForUpdates});
+      return;
+    }
   }
 }
 
@@ -157,20 +181,33 @@ async function submitMaintenance(operation, target, dialog) {
   followMaintenance(job, dialog);
 }
 
+// Existing installations report these step names from the host maintenance script.
+const upgradeStages = new Map([
+  ['预检版本、空间与任务', 10],
+  ['备份数据库与配置', 20],
+  ['在临时数据库演练恢复', 35],
+  ['核对镜像摘要及平台', 50],
+  ['切换网页和收信服务', 70],
+  ['验证版本、数据库、心跳与同步进度', 85]
+]);
+
 function followMaintenance(job, dialog) {
   const upgrade = job.operation === 'upgrade';
-  const progress = (current, text) => showUpdate(watchedJob.dialog, '正在更新至 v' + job.target,
-    `任务 #${job.id} · ${text || current.step || taskStates[current.status]}`, { busy:true, dismiss:'后台运行' });
-  if (watchedJob?.id === job.id) {
-    if (dialog) {
-      watchedJob.dialog = dialog;
-      progress(job);
+  const watch = watchedJob?.id === job.id ? watchedJob : {
+    id:job.id, operation:job.operation, target:job.target, percent:5
+  };
+  if (dialog) watch.dialog = dialog;
+  function progress(current, text) {
+    if (current) {
+      const value = current.status === 'completed' ? 95 : upgradeStages.get(current.step);
+      watch.percent = Math.max(watch.percent, value || 0);
     }
-    return;
+    watch.text = text || current.step || taskStates[current.status];
+    showProgress(watch.dialog, '正在更新至 v' + job.target, watch.text, watch.percent);
   }
-  const watch = { id:job.id, dialog };
+  if (upgrade) progress(job);
+  if (watchedJob === watch) return;
   watchedJob = watch;
-  if (dialog) progress(job);
 
   async function poll() {
     if (watchedJob !== watch) return;
@@ -179,7 +216,7 @@ function followMaintenance(job, dialog) {
       config = await api('/api/admin/system', { signal:AbortSignal.timeout(12000) });
     } catch {
       if (watchedJob !== watch) return;
-      if (upgrade) progress(job, '暂时无法连接服务，正在重试…');
+      if (upgrade) progress(null, '暂时无法连接服务，正在重试…');
       setTimeout(poll, 4000);
       return;
     }
@@ -198,8 +235,10 @@ function followMaintenance(job, dialog) {
         setTimeout(poll, 3000);
         return;
       }
-      showUpdate(watch.dialog, '更新成功', '已运行 v' + job.target + '，正在刷新页面…');
-      toastMessage('更新成功，正在刷新页面');
+      watch.percent = 100;
+      watch.text = '已运行 v' + job.target + '，正在刷新页面…';
+      showProgress(watch.dialog, '更新成功', watch.text, watch.percent, '关闭');
+      if (!watch.dialog?.isConnected) toastMessage('更新成功，正在刷新页面');
       setTimeout(() => location.reload(), 900);
       return;
     }
@@ -225,7 +264,7 @@ function renderNotices(data) {
     promptedVersion = data.update;
     api('/api/admin/system').then(config => {
       if (config.available && !config.check_error && state.activeSection === 'overview' && !modalRoot.children.length) {
-        showRelease(updateDialog(), config);
+        return prepareRelease(updateDialog(), config);
       }
     }).catch(() => {});
   }

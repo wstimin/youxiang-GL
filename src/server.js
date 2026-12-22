@@ -305,12 +305,6 @@ async function sessionAuth(req, res, next) {
   next();
 }
 
-async function adminPageAuth(req, res, next) {
-  noStore(res);
-  if (await readAdminSession(req)) return res.sendStatus(404);
-  next();
-}
-
 function csrf(req, res, next) {
   if (req.method === 'GET' || req.method === 'HEAD') return next();
   const supplied = String(req.headers['x-csrf-token'] || '');
@@ -399,10 +393,6 @@ app.get('/', async (_req, res) => {
     : '';
   res.type('html').send(homepage.replace('<!-- mail-purchase -->', () => button));
 });
-app.get('/admin', adminNetwork, adminPageAuth, (_req, res) => {
-  res.sendFile(path.join(__dirname, '..', 'public', 'admin.html'));
-});
-
 app.post('/api/query', async (req, res, next) => {
   noStore(res);
   const ip = extractClientIp(req);
@@ -1492,9 +1482,11 @@ require('./microsoft').registerMicrosoft(app, adminApi, testImap);
 registerOperations(app, adminApi);
 require('./reconciliation').registerReconciliation(app, adminApi);
 require('./integrations').registerIntegrations(app, adminApi);
-registerLoginEntry(app, adminApi, adminNetwork, (_req,res)=>{
+registerLoginEntry(app, adminApi, adminNetwork, async (req,res)=>{
   noStore(res);
-  res.sendFile(path.join(__dirname, '..', 'public', 'login.html'));
+  res.vary('Cookie');
+  const page = await readAdminSession(req) ? 'login.html' : 'admin.html';
+  res.sendFile(path.join(__dirname, '..', 'public', page));
 });
 
 app.use((error, req, res, _next) => {

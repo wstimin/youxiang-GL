@@ -7,8 +7,12 @@
   try {
     const state = await fetch('/api/admin/state',{cache:'no-store'});
     if (!state.ok) throw new Error('会话已过期，请返回后台登录后重试。');
+    const {csrfToken,loginPath} = await state.json();
+    const back = document.querySelector('#return-admin');
+    back.href = loginPath;
+    back.classList.remove('hidden');
     const response = await fetch('/api/admin/microsoft/finish',{
-      method:'POST', headers:{'Content-Type':'application/json','X-CSRF-Token':(await state.json()).csrfToken},
+      method:'POST', headers:{'Content-Type':'application/json','X-CSRF-Token':csrfToken},
       body:JSON.stringify({code:params.get('code'),state:params.get('state')})
     });
     const data = await response.json();

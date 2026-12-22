@@ -5,6 +5,44 @@ const assert = require('node:assert/strict');
 const {execute,validRelease,tick,host} = require('../scripts/maintenance.cjs');
 const operations = require('node:fs').readFileSync('public/operations.js', 'utf8');
 
+test('one update check waits for host approval before offering a single install action', async () => {
+  const config = {available:true, version:'1.2.2', release_version:'1.2.3', jobs:[], executor:{automatic:true}};
+  const calls = [], progress = [], results = [];
+  const context = {
+    AbortSignal, config, progress, results, dialog:{isConnected:true}, escapeHtml:String,
+    document:{querySelectorAll:()=>[]},
+    setTimeout: (fn,ms) => { if (ms === 2500) fn(); },
+    api:async (path,opts)=>{
+      calls.push([path,opts.method]);
+      if (path.endsWith('/check')) return {};
+      if (path.endsWith('/maintenance')) {
+        assert.deepEqual(JSON.parse(opts.body),{operation:'upgrade',target:'1.2.3'});
+        return {id:'42'};
+      }
+      return calls.length===2 ? config : {...config, executor:{automatic:true, from:'1.2.2',version:'1.2.3'}};
+    }
+  };
+  const vm = require('node:vm');
+  await vm.runInNewContext(operations + `
+    updateDialog = () => dialog;
+    renderMaintenance = () => {};
+    showProgress = (d,t,s,value) => progress.push(value);
+    showUpdate = (d,t,s,options) => results.push(options);
+    checkForUpdates();
+  `, context);
+  assert.deepEqual(progress,[10,60]);
+  assert.equal(results.length,1);
+  assert.equal(results[0].label,'立即更新');
+  assert.deepEqual(calls.map(([path])=>path),['/api/admin/system/check','/api/admin/system','/api/admin/system']);
+  await results[0].action();
+  assert.deepEqual(calls.filter(([,method])=>method==='POST').map(([path])=>path),['/api/admin/system/check','/api/admin/maintenance']);
+  for (const executor of [null,{automatic:false}]) {
+    context.executor = executor;
+    await vm.runInNewContext('prepareRelease(dialog,{...config,executor});',context);
+    assert.equal(results.at(-1).action,null);
+  }
+});
+
 function simulateUpdate(operation = 'upgrade') {
   const timers = [];
   let reloads = 0;
@@ -17,8 +55,10 @@ function simulateUpdate(operation = 'upgrade') {
     document: { querySelector: () => null }, toastMessage() {},
     location: { reload() { reloads++; } }
   };
-  require('node:vm').runInNewContext(operations + '\nfollowMaintenance(job);', context);
+  const progress = context.progress = [];
+  require('node:vm').runInNewContext(operations + '\nshowProgress = (d,t,s,value) => progress.push(value); followMaintenance(job);', context);
   return {
+    progress,
     async poll(status, changes = {}, version = job.target) {
       reply = status && { jobs: [{ ...job, status, ...changes }], version };
       const next = timers.shift();
@@ -32,11 +72,13 @@ function simulateUpdate(operation = 'upgrade') {
 
 test('update waits for the running target version after reconnection and reloads once', async () => {
   const update = simulateUpdate();
-  assert.equal(await update.poll('running'), 0);
+  assert.equal(await update.poll('running',{step:'备份数据库与配置'}), 0);
+  assert.equal(await update.poll('running',{step:'切换网页和收信服务'}), 0);
   assert.equal(await update.poll(null), 0);
   assert.equal(await update.poll('completed', {}, '1.0.2'), 0);
   assert.equal(await update.poll('completed'), 0);
   assert.equal(await update.poll(), 1);
+  assert.deepEqual(update.progress,[5,20,70,70,95,100]);
   assert.equal(update.pending(), 0);
 });
 

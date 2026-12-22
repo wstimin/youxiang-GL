@@ -26,7 +26,8 @@ function registerSetup(app, { adminNetwork, noStore, rateLimit }) {
     if (req.path === '/health' || req.path === '/api/version' || req.path === '/setup' || req.path.startsWith('/api/setup/')) return next();
     if (!await pending()) return next();
     noStore(res);
-    if (req.method === 'GET' && ['/', '/admin', '/admin/login'].includes(req.path)) return res.redirect('/setup');
+    if (req.path === '/admin') return res.sendStatus(404);
+    if (req.method === 'GET' && ['/', '/admin/login'].includes(req.path)) return res.redirect('/setup');
     res.status(503).json({ error:'请先完成安装' });
   });
 

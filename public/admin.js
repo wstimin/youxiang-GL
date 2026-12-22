@@ -96,7 +96,7 @@ async function api(url, options = {}) {
   if (state.csrfToken) headers['X-CSRF-Token'] = state.csrfToken;
   const response = await fetch(url, { ...options, headers, cache: 'no-store' });
   if (response.status === 401) {
-    location.replace(state.data?.loginPath || '/admin/login');
+    location.replace(state.data?.loginPath || location.pathname);
     throw new Error('登录已失效');
   }
   const data = await response.json();
@@ -479,7 +479,7 @@ function setupLoginEntry() {
     event.preventDefault();
     if (submit.disabled) return;
     const pending = path();
-    if (!confirm('保存后旧入口会立即失效，当前页面将自动跳转到以下登录地址。\n\n'+fullAddress(pending)+'\n\n确认修改？')) return;
+    if (!confirm('保存后旧入口会立即失效，当前页面将自动跳转到以下后台地址。\n\n'+fullAddress(pending)+'\n\n确认修改？')) return;
     saving = true;
     for (const control of form.elements) control.disabled = true;
     try {

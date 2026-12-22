@@ -42,7 +42,7 @@ async function checkLoginEntry(req,res,next) {
   next();
 }
 
-function registerLoginEntry(app,adminApi,adminNetwork,sendLogin) {
+function registerLoginEntry(app,adminApi,adminNetwork,sendEntry) {
   app.patch('/api/admin/login-path',...adminApi(async(req,res)=>{
     const {path,previous}=req.body || {};
     if (typeof previous!=='string') return res.status(400).json({error:'请刷新后重新设置入口'});
@@ -51,10 +51,10 @@ function registerLoginEntry(app,adminApi,adminNetwork,sendLogin) {
   }));
   app.get([defaultPath,'/:entry'],async(req,res,next)=>{
     res.set('Cache-Control','no-store');
-    const requested=req.params.entry===undefined ? defaultPath : '/'+req.params.entry;
+    const requested=req.params.entry===undefined ? req.path.replace(/\/$/,'') : '/'+req.params.entry;
     if (normalizePath(requested)!==requested || requested!==await currentPath()) return res.sendStatus(404);
     next();
-  },adminNetwork,sendLogin);
+  },adminNetwork,sendEntry);
 }
 
 async function command(args) {
