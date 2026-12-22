@@ -1,6 +1,6 @@
 {
   "name": "icloud-code-vault",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "private": true,
   "description": "Private multi-provider verification-code inbox for authorized mailboxes",
   "main": "src/server.js",
@@ -8,7 +8,7 @@
     "start": "node src/server.js",
     "worker": "node src/worker.js",
     "package:panels": "node scripts/package-panels.cjs",
-    "check": "node --check scripts/package-panels.cjs && node --check src/setup.js && node --check public/setup.js && node --check scripts/maintenance.cjs && node --check src/search.js && node --check src/reconciliation.js && node --check src/microsoft.js && node --check public/microsoft.js && node --check src/server.js && node --check src/query-api.js && node --check src/api-keys.js && node --check public/expiry.js && node --check public/grant-controls.js && node --check public/key-editor.js && node --check src/integrations.js && node --check src/sources.js && node --check src/custom-source.js && node --check src/source-http.js && node --check src/source-admin.js && node --check public/source-editor.js && node --check src/operations.js && node --check src/mailboxes.js && node --check src/worker.js && node --check src/lib.js && node --check src/extract.js && node --check src/totp.js && node --check public/admin.js && node --check public/integrations.js && node --check public/operations.js && node --check public/version.js && node --check public/totp-tools.js && node --check public/query.js && node --check public/login.js",
+    "check": "node --check scripts/package-panels.cjs && node --check src/setup.js && node --check public/setup.js && node --check scripts/maintenance.cjs && node --check src/search.js && node --check src/reconciliation.js && node --check src/microsoft.js && node --check public/microsoft.js && node --check src/login-entry.js && node --check src/server.js && node --check src/query-api.js && node --check src/api-keys.js && node --check public/expiry.js && node --check public/grant-controls.js && node --check public/key-editor.js && node --check src/integrations.js && node --check src/sources.js && node --check src/custom-source.js && node --check src/source-http.js && node --check src/source-admin.js && node --check public/source-editor.js && node --check src/operations.js && node --check src/mailboxes.js && node --check src/worker.js && node --check src/lib.js && node --check src/extract.js && node --check src/totp.js && node --check public/admin.js && node --check public/integrations.js && node --check public/operations.js && node --check public/version.js && node --check public/totp-tools.js && node --check public/query.js && node --check public/login.js",
     "test": "node --test test/*.test.js"
   },
   "engines": {

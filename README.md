@@ -9,7 +9,7 @@
 ## 已包含功能
 
 - 公网多人查询页面：`/`
-- 独立管理员入口：`/admin/login`
+- 管理员登录入口默认为 `/admin/login`，可在安全设置中手动修改或随机生成
 - 管理端服务端会话校验、CSRF、登录限流和可选 IP 白名单
 - 管理员 TOTP 双重认证
 - 独立的第三方平台 TOTP 密钥库，不与母邮箱、子邮箱或查询密钥绑定
@@ -78,6 +78,25 @@ sudo sh /tmp/icloud-hq-deploy.sh
 ```
 
 管理员创建后，修改 `.env` 中的 `ADMIN_PASSWORD` 不会更改数据库密码。请在管理后台的“安全设置”里修改管理员密码，并启用 TOTP。
+
+## 修改和找回后台登录入口
+
+在「安全设置 → 后台登录入口」中输入后缀或点「随机生成」。后缀区分大小写，支持 1 至 64 个汉字、字母、数字、短横线或下划线。请避开 admin、api、assets、health、setup 和 microsoft-callback 等系统路径。输入 `管理入口_8-A` 对应的地址是 `https://code.example.com/管理入口_8-A`。
+
+核对预览后点「保存入口」并确认，再点「复制地址」更新书签。旧地址立即返回 404。修改不会退出已登录设备，正在进行的动态验证码登录需要重新开始。点「恢复默认」再保存可恢复 `/admin/login`。设置保存在数据库中，保留数据库升级时会沿用。
+
+忘记地址时，在 Web 容器内运行 `node src/login-entry.js show`。在 Linux 一键安装目录下也可用以下命令，按需要选一条执行。
+
+```sh
+# 查看当前入口
+docker compose -f compose.production.yaml exec -T web node src/login-entry.js show
+# 手动修改后缀
+docker compose -f compose.production.yaml exec -T web node src/login-entry.js set 'your-entry'
+# 恢复默认入口
+docker compose -f compose.production.yaml exec -T web node src/login-entry.js reset
+```
+
+1Panel 或宝塔可在面板的 Web 容器终端运行上述 `node` 命令。修改立即生效，无需重启。请继续使用强密码和动态验证码。
 
 ## 接入邮箱
 
@@ -158,7 +177,7 @@ cd /opt/icloud-hq
 docker compose -f compose.production.yaml up -d --force-recreate web
 ```
 
-该配置会同时限制 `/admin`、`/admin/login` 和 `/api/admin/*`。如果管理员网络 IP 经常变化，请留空并依靠强密码和 TOTP，或者在服务器前增加 Tailscale/WireGuard。
+该配置会同时限制 `/admin`、当前的登录入口和 `/api/admin/*`。如果管理员网络 IP 经常变化，请留空并依靠强密码和 TOTP，或者在服务器前增加 Tailscale/WireGuard。
 
 ## 邮件匹配验证
 

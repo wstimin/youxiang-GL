@@ -108,6 +108,7 @@ create_environment() {
     return
   fi
 
+  new_install=1
   prompt "Public domain, for example code.example.com"
   DOMAIN="$REPLY"
   prompt "Let's Encrypt email"
@@ -232,7 +233,11 @@ main() {
   say ""
   say "Deployment complete."
   say "Public page: https://$(sed -n 's/^DOMAIN=//p' "${INSTALL_DIR}/.env")/"
-  say "Administrator: https://$(sed -n 's/^DOMAIN=//p' "${INSTALL_DIR}/.env")/admin/login"
+  if [ "${new_install:-0}" = 1 ]; then
+    say "Administrator: https://$(sed -n 's/^DOMAIN=//p' "${INSTALL_DIR}/.env")/admin/login"
+  else
+    say "Administrator login path preserved. To view it in the installation directory run docker compose -f $COMPOSE_FILE exec -T web node src/login-entry.js show"
+  fi
   say "Run this same script again whenever you want to update to the latest image."
 }
 

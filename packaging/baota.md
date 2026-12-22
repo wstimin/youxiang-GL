@@ -9,3 +9,7 @@
 3. 在文件管理中查看 config/app.env 中的 SETUP_KEY，通过正式域名完成网页安装。请勿公开安装码和配置文件。
 4. 使用 CodeMail 后台「系统设置」更新，不要再通过面板创建同名编排。升级只替换 Web 和 Worker，域名及证书仍由宝塔管理。保留整个安装目录，定期将备份复制到其他主机。
 5. 卸载时先备份，再在原目录执行 sh scripts/uninstall.sh 和 docker compose down。数据库位于 data，切勿误删。
+
+## 找回登录入口
+
+管理员可在「安全设置」里手动修改登录后缀或随机生成。进入 Web 容器终端，运行 `node src/login-entry.js show` 查看当前路径，`node src/login-entry.js set 'your-entry'` 手动修改，或 `node src/login-entry.js reset` 恢复默认的 `/admin/login`。

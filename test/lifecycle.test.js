@@ -357,4 +357,5 @@ test('mail lifecycle in isolated PostgreSQL', async t => {
   });
   await require('./key-lifecycle.cjs')({t,call,query});
   await require('./custom-source.cjs')({t,call,query,one});
+  await require('./login-entry.cjs')({t,call,query,server});
 });

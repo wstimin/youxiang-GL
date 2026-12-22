@@ -316,6 +316,22 @@ td > input[type=checkbox] { float: left; margin: 8px 10px 0 0; }
 .security-summary-card.tone-success .summary-icon { background: var(--success-soft); color: var(--success); }
 .security-summary-card.tone-warning .summary-icon { background: var(--warning-soft); color: var(--warning); }
 .security-summary-card.tone-danger .summary-icon { background: var(--danger-soft); color: var(--danger); }
+#login-path-form { display: grid; gap: 12px; font-size: 12px; }
+.entry-current, .entry-fields { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.entry-current { background: var(--primary-soft); padding: 10px 14px; color: var(--primary-dark); border-radius: var(--radius); }
+.entry-current strong { overflow-wrap: anywhere; flex: 1 1 230px; user-select: all; }
+.entry-current .btn { min-height: 32px; }
+.entry-fields { align-items: end; }
+.entry-fields .field { flex: 1 1 230px; min-width: 0; }
+#entry-hint { font-size: 11px; line-height: 1.6; color: var(--text-secondary); }
+#entry-feedback { overflow-wrap: anywhere; }
+#entry-feedback:empty { display: none; }
+@media (max-width: 640px) {
+  .entry-fields .field { flex-basis: 100%; }
+  .entry-fields .btn { flex: 1; padding-inline: 9px; }
+  .entry-current { align-items: start; }
+  .entry-current strong { flex-basis: 100%; }
+}
 .security-setting-row { min-height: 108px; display: grid; grid-template-columns: 40px minmax(0, 1fr) auto; align-items: center; gap: 14px; }
 .security-setting-copy { min-width: 0; display: grid; gap: 5px; }
 .security-setting-copy strong { font-size: 13px; }

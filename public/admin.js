@@ -96,7 +96,7 @@ async function api(url, options = {}) {
   if (state.csrfToken) headers['X-CSRF-Token'] = state.csrfToken;
   const response = await fetch(url, { ...options, headers, cache: 'no-store' });
   if (response.status === 401) {
-    location.replace('/admin/login');
+    location.replace(state.data?.loginPath || '/admin/login');
     throw new Error('登录已失效');
   }
   const data = await response.json();
@@ -213,6 +213,7 @@ function badge(status, enabled = true) {
 }
 
 const auditActionLabels = Object.freeze({
+  login_path_changed: '修改后台登录入口', login_path_reset: '恢复默认登录入口',
   provider_connected:'接入第三方 API', provider_edited:'编辑第三方 API', provider_tested:'测试第三方 API',
   provider_queued:'请求同步第三方 API', provider_revoked:'断开第三方 API', provider_switch:'切换第三方 API 模块',
   query_failed: '查询失败',
@@ -429,6 +430,75 @@ function renderMailTrend(days) {
   });
 }
 
+function setupLoginEntry() {
+  const form = document.querySelector('#login-path-form');
+  const input = form.querySelector('#entry-suffix');
+  const submit = form.querySelector('[type=submit]');
+  const feedback = form.querySelector('#entry-feedback');
+  const address = form.querySelector('#entry-address');
+  const defaultPath = '/admin/login';
+  let current = '';
+  let saving = false;
+  const path = () => '/' + input.value.trim().replace(/^\//, '');
+  const fullAddress = value => location.origin + value;
+  function message(text, error = false) {
+    feedback.textContent = text;
+    feedback.classList.toggle('danger-text',error);
+  }
+  function preview() {
+    const pending = path();
+    const valid = pending===defaultPath || /^\/[a-zA-Z0-9_\-\p{Script=Han}]{1,64}$/u.test(pending);
+    submit.disabled = !current || saving || !valid || pending===current;
+    if (!valid) return message('请填写有效的单段后缀，无需输入域名。',true);
+    message(pending===current ? '' : '保存后使用 '+fullAddress(pending));
+  }
+  function render(value) {
+    if (!value || value===current) return;
+    current = value;
+    address.textContent = fullAddress(value);
+    input.value = value.slice(1);
+    preview();
+  }
+  input.oninput = preview;
+  form.querySelector('#generate-entry').onclick = () => {
+    const bytes = crypto.getRandomValues(new Uint8Array(12));
+    input.value = Array.from(bytes,b=>b.toString(16).padStart(2,'0')).join('');
+    preview();
+  };
+  form.querySelector('#reset-entry').onclick = () => {
+    input.value = defaultPath.slice(1);
+    preview();
+  };
+  form.querySelector('#copy-entry').onclick = async () => {
+    try {
+      await navigator.clipboard.writeText(address.textContent);
+      toastMessage('已复制当前登录地址');
+    } catch { toastMessage('请手动复制当前地址'); }
+  };
+  form.onsubmit = async event => {
+    event.preventDefault();
+    if (submit.disabled) return;
+    const pending = path();
+    if (!confirm('保存后旧入口会立即失效，请记下新地址。\n\n'+fullAddress(pending)+'\n\n确认修改？')) return;
+    saving = true;
+    for (const control of form.elements) control.disabled = true;
+    try {
+      const result = await api('/api/admin/login-path', {method:'PATCH',body:JSON.stringify({path:pending,previous:current})});
+      state.data.loginPath = result.loginPath;
+      render(result.loginPath);
+      message('已保存，请复制上方地址并更新书签。');
+    } catch(error) {
+      message(error.message,true);
+    } finally {
+      saving = false;
+      for (const control of form.elements) control.disabled = false;
+      submit.disabled = path()===current;
+    }
+  };
+  return render;
+}
+const renderLoginEntry = setupLoginEntry();
+
 function renderSecuritySummary(data) {
   const target = document.querySelector('#security-summary');
   if (!target) return;
@@ -475,6 +545,7 @@ function render() {
   ].map(([icon, label, healthy, detail]) => `<div class="status-item"><span class="status-service-icon"><i data-lucide="${icon}"></i></span><div><strong><span class="status-dot${healthy ? '' : ' warn'}"></span>${label}</strong><span class="muted">${escapeHtml(detail)}</span></div><span class="badge${healthy ? '' : ' error'}">${healthy ? '正常' : '注意'}</span></div>`).join('');
 
   renderMailTrend(data.trend);
+  renderLoginEntry(data.loginPath);
   renderSecuritySummary(data);
   renderAliasFilters(data);
   document.querySelector('#account-count').textContent = `${adminPagination.accounts.total} 个母邮箱`;
@@ -1291,7 +1362,7 @@ document.querySelector('#password-form').addEventListener('submit', async (event
   try { await api('/api/admin/password', { method: 'POST', body: JSON.stringify({ currentPassword: document.querySelector('#current-password').value, newPassword: document.querySelector('#new-password').value }) }); event.currentTarget.reset(); toastMessage('登录密码已更新'); } catch (error) { toastMessage(error.message); }
 });
 
-document.querySelector('#logout').addEventListener('click', async () => { await api('/api/admin/logout', { method: 'POST' }); location.replace('/admin/login'); });
+document.querySelector('#logout').addEventListener('click', async () => { const {loginPath} = await api('/api/admin/logout', { method: 'POST' }); location.replace(loginPath); });
 
 lucide.createIcons();
 inbox.emptyDetail = document.querySelector('#inbox-message-detail .inbox-detail-empty').cloneNode(true);

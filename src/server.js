@@ -27,6 +27,7 @@ const { registerOperations, settings, isNewer, build, validPurchaseUrl } = requi
 const adminAllowedIps = new Set(String(process.env.ADMIN_ALLOWED_IPS || '')
   .split(',').map((item) => item.trim()).filter(Boolean));
 const rateBuckets = new Map();
+const { registerLoginEntry, checkLoginEntry } = require('./login-entry');
 const { expiryDate } = require('../public/expiry');
 const { mailProviders, createAlias } = require('./mailboxes');
 
@@ -49,7 +50,10 @@ app.use(helmet({
 }));
 app.use(express.json({ limit: '32kb' }));
 app.use(express.urlencoded({ extended: false, limit: '32kb' }));
-app.use('/assets', express.static(path.join(__dirname, '..', 'public'), {
+app.use('/assets', (req,res,next)=>{
+  if (!/^\/(?:[\w-]+\/)*[\w.-]+\.(?:js|css|svg)$/.test(req.path)) return res.sendStatus(404);
+  next();
+}, express.static(path.join(__dirname, '..', 'public'), {
   etag: true,
   maxAge: '1h',
   index: false
@@ -280,36 +284,31 @@ function adminNetwork(req, res, next) {
   return res.status(403).json({ error: '此网络无权访问管理端' });
 }
 
+async function readAdminSession(req) {
+  const sessionToken = readCookie(req, 'cv_session');
+  if (!sessionToken) return '请先登录';
+  const result = await pool.query(
+    `SELECT s.csrf_token, s.expires_at, u.id, u.email, u.role, u.totp_secret_encrypted,
+       (SELECT login_path FROM system_settings) AS login_path
+     FROM sessions s JOIN users u ON u.id = s.user_id
+     WHERE s.id_hash = $1 AND s.expires_at > NOW() AND u.role = 'admin'`,
+    [digest(sessionToken)]
+  );
+  if (!result.rowCount) return '登录已失效';
+  req.admin = result.rows[0];
+  req.sessionToken = sessionToken;
+}
+
 async function sessionAuth(req, res, next) {
-  try {
-    const sessionToken = readCookie(req, 'cv_session');
-    if (!sessionToken) return res.status(401).json({ error: '请先登录' });
-    const result = await pool.query(
-      `SELECT s.csrf_token, s.expires_at, u.id, u.email, u.role, u.totp_secret_encrypted
-       FROM sessions s JOIN users u ON u.id = s.user_id
-       WHERE s.id_hash = $1 AND s.expires_at > NOW() AND u.role = 'admin'`,
-      [digest(sessionToken)]
-    );
-    if (!result.rowCount) return res.status(401).json({ error: '登录已失效' });
-    req.admin = result.rows[0];
-    req.sessionToken = sessionToken;
-    next();
-  } catch (error) {
-    next(error);
-  }
+  const error = await readAdminSession(req);
+  if (error) return res.status(401).json({ error });
+  next();
 }
 
 async function adminPageAuth(req, res, next) {
-  const sessionToken = readCookie(req, 'cv_session');
-  if (!sessionToken) return res.redirect('/admin/login');
-  try {
-    const result = await pool.query(
-      'SELECT 1 FROM sessions WHERE id_hash = $1 AND expires_at > NOW()',
-      [digest(sessionToken)]
-    );
-    if (!result.rowCount) return res.redirect('/admin/login');
-    next();
-  } catch (error) { next(error); }
+  noStore(res);
+  if (await readAdminSession(req)) return res.sendStatus(404);
+  next();
 }
 
 function csrf(req, res, next) {
@@ -400,12 +399,7 @@ app.get('/', async (_req, res) => {
     : '';
   res.type('html').send(homepage.replace('<!-- mail-purchase -->', () => button));
 });
-app.get('/admin/login', adminNetwork, (_req, res) => {
-  noStore(res);
-  res.sendFile(path.join(__dirname, '..', 'public', 'login.html'));
-});
 app.get('/admin', adminNetwork, adminPageAuth, (_req, res) => {
-  noStore(res);
   res.sendFile(path.join(__dirname, '..', 'public', 'admin.html'));
 });
 
@@ -708,7 +702,7 @@ app.post('/api/query/totp', async (req, res, next) => {
   }
 });
 
-app.post('/api/admin/login', adminNetwork, async (req, res, next) => {
+app.post('/api/admin/login', adminNetwork, checkLoginEntry, async (req, res, next) => {
   noStore(res);
   const ip = extractClientIp(req);
   const limit = rateLimit(`login:${ip}`, loginLimit, 15 * 60 * 1000);
@@ -742,7 +736,7 @@ app.post('/api/admin/login', adminNetwork, async (req, res, next) => {
   } catch (error) { next(error); }
 });
 
-app.post('/api/admin/login/totp', adminNetwork, async (req, res, next) => {
+app.post('/api/admin/login/totp', adminNetwork, checkLoginEntry, async (req, res, next) => {
   noStore(res);
   const ip = extractClientIp(req);
   const limit = rateLimit(`login-totp:${ip}`, loginLimit, 15 * 60 * 1000);
@@ -810,6 +804,7 @@ app.get('/api/admin/state', ...adminApi(async (req, res) => {
   const maintenance = await pool.query('SELECT operation,status,step FROM maintenance_jobs ORDER BY id DESC LIMIT 1');
   res.json({
     csrfToken: req.admin.csrf_token,
+    loginPath: req.admin.login_path,
     maintenance:maintenance.rows[0],
     update:config.release_version && !config.check_error && isNewer(config.release_version,build.version) ? config.release_version : null,
     admin: { email: req.admin.email, totpEnabled: Boolean(req.admin.totp_secret_encrypted) },
@@ -1486,7 +1481,7 @@ app.post('/api/admin/password', ...adminApi(async (req, res) => {
 app.post('/api/admin/logout', ...adminApi(async (req, res) => {
   await pool.query('DELETE FROM sessions WHERE id_hash = $1', [digest(req.sessionToken)]);
   res.setHeader('Set-Cookie', 'cv_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0');
-  res.json({ ok: true });
+  res.json({ ok: true, loginPath: req.admin.login_path });
 }));
 
 app.get('/microsoft-callback',adminNetwork,(_req,res) => {
@@ -1497,6 +1492,10 @@ require('./microsoft').registerMicrosoft(app, adminApi, testImap);
 registerOperations(app, adminApi);
 require('./reconciliation').registerReconciliation(app, adminApi);
 require('./integrations').registerIntegrations(app, adminApi);
+registerLoginEntry(app, adminApi, adminNetwork, (_req,res)=>{
+  noStore(res);
+  res.sendFile(path.join(__dirname, '..', 'public', 'login.html'));
+});
 
 app.use((error, req, res, _next) => {
   if (res.headersSent) return _next(error);

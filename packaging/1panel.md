@@ -11,3 +11,7 @@ CodeMail 将多邮箱收件、验证码查询、API 与 2FA 管理集中到一�
 3. 网站绑定域名和 HTTPS 证书。宿主机代理到 http://127.0.0.1:17890，容器内的 OpenResty 可通过 1panel-network 代理到 http://实际应用容器名:3000。传递原 Host、X-Forwarded-Proto 和真实客户端 IP，勿缓存 API。
 4. 在文件管理中查看实际安装目录的 config/app.env，复制 SETUP_KEY，使用正式 HTTPS 域名完成网页安装。请勿公开安装码和配置文件。
 5. 更新请在 CodeMail 后台「系统设置」操作。不要同时用面板重建应用、替换镜像或修改配置。备份请保留 config、.env、backups 和 recovery-config。卸载前先保存数据，面板删除目录可能同时删除备份。
+
+## 找回登录入口
+
+管理员可在「安全设置」里手动修改登录后缀或随机生成。进入 Web 容器终端，运行 `node src/login-entry.js show` 查看当前路径，`node src/login-entry.js set 'your-entry'` 手动修改，或 `node src/login-entry.js reset` 恢复默认的 `/admin/login`。

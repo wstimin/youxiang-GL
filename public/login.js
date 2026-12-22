@@ -38,7 +38,9 @@ form.addEventListener('submit', async (event) => {
     const payload = challenge
       ? { challenge, code: document.querySelector('#totp').value }
       : { email: document.querySelector('#email').value, password: document.querySelector('#password').value };
+    payload.loginPath = decodeURIComponent(location.pathname).replace(/\/$/, '');
     const response = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload), cache: 'no-store' });
+    if (response.status === 404) throw new Error('登录入口已变更，请使用最新地址');
     const data = await response.json();
     if (!response.ok) throw new Error(data.error || '登录失败');
     if (data.requiresTotp) {
