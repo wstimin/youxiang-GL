@@ -51,6 +51,37 @@ test('mail lifecycle in isolated PostgreSQL', async t => {
   assert.equal((await one('SELECT provider FROM mail_accounts')).provider, 'icloud');
   const alias = { address: 'a@example.test', mailAccountId: 1 };
   const { token } = await call('admin/aliases', alias, 'POST', 201);
+  await t.test('mail refresh accepts 15–300 seconds and migrates legacy 60 only once', async () => {
+    const previous = process.env.PUBLIC_MAIL_REFRESH_SECONDS;
+    const read = async () => (await call('query',{token})).mailbox.refreshAfterSeconds;
+    const save = (refresh, status=200) => call('admin/system',{poll:15,refresh},'PATCH',status);
+    try {
+      delete process.env.PUBLIC_MAIL_REFRESH_SECONDS;
+      assert.equal((await call('admin/system')).refresh,15);
+      assert.equal(await read(),15);
+      for (const value of [14,15.5,301]) await save(value,400);
+      for (const value of [300,15]) {
+        await save(value);
+        assert.equal((await call('admin/system')).refresh,value);
+        assert.equal(await read(),value);
+      }
+      for (const [stored,env,expected] of [[60,45,15],[null,60,15],[90,60,90],[null,45,45]]) {
+        process.env.PUBLIC_MAIL_REFRESH_SECONDS=String(env);
+        await query("DELETE FROM data_migrations WHERE name='mail-refresh-15'");
+        await query('UPDATE system_settings SET refresh_seconds=$1',[stored]);
+        await initDatabase();
+        assert.equal(await read(),expected);
+        assert.equal((await call('admin/system')).refresh,expected);
+      }
+      await save(60);
+      await initDatabase();
+      assert.equal(await read(),60);
+    } finally {
+      if (previous === undefined) delete process.env.PUBLIC_MAIL_REFRESH_SECONDS;
+      else process.env.PUBLIC_MAIL_REFRESH_SECONDS=previous;
+      await query('UPDATE system_settings SET refresh_seconds=NULL');
+    }
+  });
   const aliases = (await query('SELECT * FROM aliases')).rows;
   const messages = [];
   const client = {

@@ -10,7 +10,7 @@ const { authenticator } = require('otplib');
 const { parseTotpInput, generateTotp } = require('./totp');
 const { extractBodyText, publicSenderName, publicSenderText } = require('./extract');
 const {
-  pool, initDatabase, randomToken, digest, encrypt, decrypt, hashPassword,
+  pool, initDatabase, defaultMailRefreshSeconds, randomToken, digest, encrypt, decrypt, hashPassword,
   verifyPassword, normalizeEmail, validEmail, extractClientIp,
   audit, cleanExpired, transaction
 } = require('./lib');
@@ -224,7 +224,7 @@ function publicMailboxResponse(alias, stats, runtime) {
     lastCheckedAt: alias.last_checked_at,
     lastMessageAt: stats.latest_received_at,
     totalMessages: stats.total_count,
-    refreshAfterSeconds: runtime?.refresh || Math.max(30, Math.min(300, Number(process.env.PUBLIC_MAIL_REFRESH_SECONDS || 60)))
+    refreshAfterSeconds: runtime?.refresh || defaultMailRefreshSeconds()
   };
 }
 
@@ -441,10 +441,9 @@ app.post('/api/query', async (req, res, next) => {
          AND ($2::int IS NULL OR received_at >= NOW() - $2::int * interval '1 day')`,
       [alias.id, searchDays]
     ), pool.query(
-      `SELECT status, (SELECT refresh_seconds FROM system_settings) AS refresh,
+      `SELECT status, refresh_seconds AS refresh,
               heartbeat_at > NOW() - ($1::text || ' seconds')::interval AS fresh
-       FROM runtime_status
-       WHERE service = 'worker'`,
+       FROM system_settings LEFT JOIN runtime_status ON service = 'worker'`,
       [String(workerFreshSeconds)]
     )]);
     await audit({ actor: `alias:${alias.id}`, action: 'query_success', target: String(alias.id), ip });
@@ -583,10 +582,9 @@ app.post('/api/query/batch-inbox', async (req, res, next) => {
     const aliases = [...new Map(matched.rows.map((row) => [row.id, row])).values()];
     const aliasIds = aliases.map((alias) => alias.id);
     const runtimeResult = await pool.query(
-      `SELECT status, (SELECT refresh_seconds FROM system_settings) AS refresh,
+      `SELECT status, refresh_seconds AS refresh,
               heartbeat_at > NOW() - ($1::text || ' seconds')::interval AS fresh
-       FROM runtime_status
-       WHERE service = 'worker'`,
+       FROM system_settings LEFT JOIN runtime_status ON service = 'worker'`,
       [String(workerFreshSeconds)]
     );
     const runtime = runtimeResult.rows[0];

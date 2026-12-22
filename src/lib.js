@@ -18,9 +18,23 @@ function requiredHex(name) {
 const masterKey = requiredHex('MASTER_KEY_HEX');
 const tokenPepper = requiredHex('TOKEN_PEPPER_HEX');
 
+function defaultMailRefreshSeconds() {
+  const seconds = Number(process.env.PUBLIC_MAIL_REFRESH_SECONDS);
+  return Number.isInteger(seconds) ? Math.max(15, Math.min(300, seconds)) : 15;
+}
+
 async function initDatabase() {
   const schema = fs.readFileSync(path.join(__dirname, 'schema.sql'), 'utf8');
   await pool.query(schema);
+  // Web and worker can both start the upgrade. Claim and apply it atomically.
+  await pool.query(`
+    WITH claimed AS (
+      INSERT INTO data_migrations(name) VALUES ('mail-refresh-15')
+      ON CONFLICT DO NOTHING RETURNING name
+    )
+    UPDATE system_settings SET refresh_seconds = 15
+    WHERE COALESCE(refresh_seconds, $1) = 60 AND EXISTS (SELECT 1 FROM claimed)
+  `, [defaultMailRefreshSeconds()]);
   const legacy = await pool.query(
     `SELECT id, address, totp_secret_encrypted, totp_issuer, totp_account_name
      FROM aliases WHERE totp_secret_encrypted IS NOT NULL`
@@ -182,6 +196,7 @@ module.exports = {
   transaction,
   pool,
   initDatabase,
+  defaultMailRefreshSeconds,
   randomToken,
   digest,
   encrypt,

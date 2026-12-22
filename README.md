@@ -256,7 +256,7 @@ docker compose -f compose.production.yaml run --rm backup sh /usr/local/bin/back
 | `MAIL_SOURCE_URL` | 空 | 固定原始邮件接口的 HTTPS 地址，自定义 API 和 Microsoft Graph 不需要此项 |
 | `MAIL_PAGE_SIZE` | `20` | 单个密钥查询每页返回的邮件数量，最大 50 |
 | `IMAP_POLL_SECONDS` | `15` | Worker 收信轮询间隔 |
-| `PUBLIC_MAIL_REFRESH_SECONDS` | `60` | 查询页面检查新邮件和邮箱状态的间隔秒数，范围 30-300 |
+| `PUBLIC_MAIL_REFRESH_SECONDS` | `15` | 前台单邮箱检查新邮件和邮箱状态的间隔，范围 15～300 秒。可在「系统设置 → 收信与前台设置」修改，后台保存的值优先 |
 | `MAX_MESSAGE_BYTES` | `1048576` | 单封邮件最多读取字节数，防止大附件占用内存 |
 | `MAX_BODY_CHARS` | `200000` | 单封邮件最多保存的邮件信息字符数 |
 | `SESSION_HOURS` | `12` | 管理员登录会话时长 |

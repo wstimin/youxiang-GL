@@ -74,7 +74,7 @@ test('mail, alias, and TOTP records have scoped edit routes', () => {
   for (const script of ['expiry','grant-controls','key-editor','source-editor']) {
     assert.ok(adminHtml.includes('/assets/'+script+'.js?v=121-1'));
   }
-  assert.match(adminHtml, /operations\.js\?v=123-1/);
+  assert.match(adminHtml, /operations\.js\?v=125-1/);
   assert.match(adminHtml, /admin-design\.css\?v=123-1/);
   assert.match(adminHtml, /integrations\.js\?v=121-1/);
   assert.doesNotMatch(adminHtml, /styles\.css/);

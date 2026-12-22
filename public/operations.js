@@ -27,7 +27,7 @@ async function loadOperations(name) {
     <div class="card"><div class="card-header"><h3>收信与前台设置</h3></div>
       <form class="form-grid ops-panel">
         <label class="field">母邮箱轮询间隔（秒）<input type="number" name="poll" min="5" max="300" required value="${config.poll}"></label>
-        <label class="field">前台单邮箱刷新间隔（秒）<input type="number" name="refresh" min="30" max="300" required value="${config.refresh}"></label>
+        <label class="field">前台单邮箱刷新间隔（秒）<input type="number" name="refresh" min="15" max="300" required value="${config.refresh}"><small class="muted">可设置 15～300 秒，默认 15 秒。</small></label>
         <label class="field">邮件保留天数<input type="number" name="retention" min="1" max="30" required value="${config.retention}"></label>
         <label class="field">邮箱购买地址（可选）<input type="url" name="purchaseUrl" maxlength="2048" placeholder="https://shop.example.com" value="${escapeHtml(config.purchaseUrl)}">
           <small class="muted">填写后前台显示「邮箱购买」，清空并保存即可隐藏。</small></label>

@@ -1,6 +1,6 @@
 'use strict';
 
-const { pool, transaction, audit, extractClientIp, normalizeEmail, decrypt } = require('./lib');
+const { pool, transaction, audit, extractClientIp, normalizeEmail, decrypt, defaultMailRefreshSeconds } = require('./lib');
 const { recipientAddresses } = require('./extract');
 const { expiryDate } = require('../public/expiry');
 const { version } = require('../package.json');
@@ -11,7 +11,7 @@ const settingsSql = `SELECT COALESCE(poll_seconds, $1) AS poll, COALESCE(refresh
 async function settings() {
   const result = await pool.query(settingsSql, [
     Math.max(5, Number(process.env.IMAP_POLL_SECONDS || 15)),
-    Math.max(30, Math.min(300, Number(process.env.PUBLIC_MAIL_REFRESH_SECONDS || 60))),
+    defaultMailRefreshSeconds(),
     Math.max(1, Math.min(30, Number(process.env.MAIL_RETENTION_DAYS || 7)))
   ]);
   return result.rows[0];
@@ -106,8 +106,8 @@ function registerOperations(app, adminApi) {
     if (retention !== null && (!Number.isInteger(retention) || retention<1 || retention>30)) {
       return res.status(400).json({error:'邮件保留天数应为 1 至 30 天'});
     }
-    if (!Number.isInteger(poll) || poll < 5 || poll > 300 || !Number.isInteger(refresh) || refresh < 30 || refresh > 300) {
-      return res.status(400).json({ error:'收信间隔应为 5 至 300 秒，前台刷新间隔应为 30 至 300 秒' });
+    if (!Number.isInteger(poll) || poll < 5 || poll > 300 || !Number.isInteger(refresh) || refresh < 15 || refresh > 300) {
+      return res.status(400).json({ error:'收信间隔应为 5 至 300 秒，前台刷新间隔应为 15 至 300 秒' });
     }
     await pool.query(`UPDATE system_settings SET poll_seconds=$1, refresh_seconds=$2,
       retention_days=COALESCE($3,retention_days), purchase_url=COALESCE($4,purchase_url)`, [poll,refresh,retention,link ?? null]);

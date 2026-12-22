@@ -394,7 +394,15 @@ CREATE TABLE IF NOT EXISTS system_settings (
   release_note TEXT,
   check_error TEXT
 );
-INSERT INTO system_settings(singleton) VALUES (TRUE) ON CONFLICT DO NOTHING;
+CREATE TABLE IF NOT EXISTS data_migrations (
+  name TEXT PRIMARY KEY,
+  applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+-- Fresh installs have no legacy refresh preference to convert.
+WITH fresh AS (
+  INSERT INTO system_settings(singleton) VALUES (TRUE) ON CONFLICT DO NOTHING RETURNING singleton
+)
+INSERT INTO data_migrations(name) SELECT 'mail-refresh-15' FROM fresh ON CONFLICT DO NOTHING;
 
 ALTER TABLE mail_accounts ADD COLUMN IF NOT EXISTS account_label TEXT NOT NULL DEFAULT '';
 ALTER TABLE mail_accounts ADD COLUMN IF NOT EXISTS pending_auth BOOLEAN NOT NULL DEFAULT FALSE;

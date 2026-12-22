@@ -244,12 +244,12 @@ function updateTimers() {
   }
 }
 
-function scheduleMailRefresh(seconds = mailState.mailbox?.refreshAfterSeconds || 60, state = mailState) {
+function scheduleMailRefresh(seconds = mailState.mailbox?.refreshAfterSeconds || 15, state = mailState) {
   if (state !== mailState) return;
   clearTimeout(mailRefreshTimer);
   if (state.token && state.resultsVisible && inboxWorkspace.dataset.view === 'mail' &&
       (state.filter !== 'code' || !document.hidden)) {
-    const delay = state.filter === 'code' ? 15000 : Math.max(30,seconds)*1000;
+    const delay = state.filter === 'code' ? 15000 : Math.max(15, Math.min(300, seconds))*1000;
     state.refreshAt = Date.now()+delay;
     mailRefreshTimer = setTimeout(() => pollForNewMail(seconds, state), delay);
   }
@@ -343,7 +343,7 @@ function mailFilters(state) {
   };
 }
 
-async function pollForNewMail(refreshSeconds = 60, state = mailState) {
+async function pollForNewMail(refreshSeconds = 15, state = mailState) {
   if (mailRefreshInFlight || state.loading || state.searchTimer || !state.token || state !== mailState || inboxWorkspace.dataset.view !== 'mail') {
     if (state === mailState) scheduleMailRefresh(refreshSeconds, state);
     return;
@@ -617,7 +617,7 @@ async function loadMessages({ reset = false, unlock = false, search = false, sta
         updateMailFilterUi();
       }
       setRefreshLabel(state);
-      scheduleMailRefresh(data.mailbox?.refreshAfterSeconds || 60,state);
+      scheduleMailRefresh(data.mailbox?.refreshAfterSeconds || 15,state);
     }
     renderIcons();
     return true;
