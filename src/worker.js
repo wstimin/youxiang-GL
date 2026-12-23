@@ -2,6 +2,7 @@
 
 const crypto = require('node:crypto');
 const { ImapFlow } = require('imapflow');
+const { ImapSessions } = require('./imap-sessions');
 const { compareFolder, processReconciliation } = require('./reconciliation');
 const { accessFor } = require('./microsoft');
 const { mailProviders } = require('./mailboxes');
@@ -24,9 +25,7 @@ const providerConcurrency = Object.freeze({
 });
 const retryMinutes = [1, 5, 15, 30];
 
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
+const imapSessions = new ImapSessions();
 
 function senderText(parsed) {
   return parsed.from?.text || parsed.sender?.text || '';
@@ -40,7 +39,7 @@ function headerText(source) {
 
 function classifyError(error) {
   const value = String(error?.message || error || '未知错误');
-  if (/AUTHENTICATIONFAILED|authentication failed|invalid credentials|login failed/i.test(value)) {
+  if (error?.authenticationFailed || /AUTHENTICATIONFAILED|authentication failed|invalid credentials|login failed/i.test(value)) {
     return { status: 'login_failed', reason: '邮箱登录失败，请检查邮箱地址和应用专用密码' };
   }
   if (/ETIMEDOUT|CONNECT_TIMEOUT|failed to establish connection in required time|timed out/i.test(value)) {
@@ -259,69 +258,112 @@ async function syncFolder(client, account, listedFolder, aliases) {
   }
 }
 
-async function syncAccount(account) {
-  let client;
+async function completeSync(account, folderCount) {
+  await pool.query(
+    `UPDATE mail_accounts SET body_sync_completed_at = COALESCE(body_sync_completed_at, NOW()),
+     first_sync_completed = TRUE, status = 'connected', verification_status = 'verified',
+     sync_status = 'completed', failure_count = 0, last_error = NULL,
+     last_synced_at = NOW(), next_retry_at = NULL,
+     backfill_days = CASE WHEN date_trunc('milliseconds', sync_requested_at) IS NOT DISTINCT FROM $2::timestamptz THEN NULL ELSE backfill_days END,
+     sync_requested_at = CASE WHEN date_trunc('milliseconds', sync_requested_at) IS NOT DISTINCT FROM $2::timestamptz THEN NULL ELSE sync_requested_at END,
+     sync_locked_at = NULL, updated_at = NOW() WHERE id = $1`,
+    [account.id, account.sync_requested_at]
+  );
+  if (account.sync_requested_at || account.failure_count || !account.first_sync_completed) {
+    await audit({ actor:'worker', action:'mail_sync_completed', target:String(account.id),
+      detail: '已处理文件夹 ' + folderCount }).catch(console.error);
+  }
+}
+
+async function syncAccount(account, sessions = imapSessions, notification = false) {
+  const id = account.id;
+  const session = !account.reconciliation && sessions.take(account);
+  let client = session?.client;
+  const reused = Boolean(client);
+  const inboxOnly = notification && reused && !account.sync_requested_at && !account.backfill_days;
+  let retained = false;
+  let watchdog;
   try {
     if (!account.reconciliation) await pool.query(
-      `UPDATE mail_accounts SET last_checked_at=NOW(), sync_locked_at=NOW(), sync_status='connecting',
-       status='connecting', updated_at=NOW() WHERE id=$1`,[account.id]);
-    const auth = account.oauth_refresh
-      ? {user:account.email, accessToken:await accessFor(account,'imap')}
-      : {user:account.email, pass:decrypt(account.app_password_encrypted)};
-    client = new ImapFlow({
-      host: account.host,
-      port: account.port,
-      secure: account.secure,
-      auth,
-      logger: false,
-      connectionTimeout: 15000,
-      greetingTimeout: 15000,
-      socketTimeout: 60000
-    });
-    await client.connect();
-    const folders = selectableFolders(await client.list());
+      `UPDATE mail_accounts SET last_checked_at=NOW(), sync_locked_at=NOW(), sync_status=$2,
+       status=$3, updated_at=NOW() WHERE id=$1`,
+      [id, reused ? 'syncing' : 'connecting', reused ? 'connected' : 'connecting']);
+    if (!client) {
+      const auth = account.oauth_refresh
+        ? {user:account.email, accessToken:await accessFor(account,'imap')}
+        : {user:account.email, pass:decrypt(account.app_password_encrypted)};
+      client = new ImapFlow({
+        host: account.host, port: account.port, secure: account.secure, auth,
+        logger: false, connectionTimeout: 15000, greetingTimeout: 15000, socketTimeout: 60000,
+        disableAutoIdle: true, maxIdleTime: 45000
+      });
+      client.on('error', () => client.close());
+      await client.connect();
+    } else {
+      // A broken socket can stall the DONE handshake before normal command timeouts start.
+      watchdog = setTimeout(() => client.close(), 60000);
+    }
+    const folders = inboxOnly ? [session.inbox] : selectableFolders(await client.list());
     if (!folders.length) throw new Error('未找到可读取的邮件夹');
-    if (!account.reconciliation) await pool.query('UPDATE mail_folders SET selectable = FALSE, updated_at = NOW() WHERE mail_account_id = $1', [account.id]);
-    if (!account.reconciliation) await pool.query("UPDATE mail_accounts SET sync_status = 'syncing', status = 'syncing' WHERE id = $1", [account.id]);
+    if (!inboxOnly) clearTimeout(watchdog);
+    const inbox = folders.find(folder => folder.path.toUpperCase() === 'INBOX');
+    const persistent = !account.reconciliation && inbox && (reused || sessions.attach(account, client, inbox));
+    if (reused && !inbox) throw new Error('收件箱不可用，将重新检查邮件夹');
+    if (persistent && folders.length > 1) {
+      // Finish with a fresh INBOX selection to include mail received while scanning other folders.
+      folders.push(folders.splice(folders.indexOf(inbox),1)[0]);
+    }
+    if (!account.reconciliation && !inboxOnly) {
+      await pool.query('UPDATE mail_folders SET selectable = FALSE, updated_at = NOW() WHERE mail_account_id = $1', [id]);
+      if (!reused) await pool.query("UPDATE mail_accounts SET sync_status = 'syncing', status = 'syncing' WHERE id = $1", [id]);
+    }
     const aliasResult = await pool.query(
-      'SELECT id, address, enabled, bound_since FROM aliases WHERE mail_account_id = $1',
-      [account.id]
+      'SELECT id, address, enabled, bound_since FROM aliases WHERE mail_account_id = $1', [id]
     );
     const errors = [];
     for (const folder of folders) {
-      try { await syncFolder(client, account, folder, aliasResult.rows); }
-      catch (error) { if (account.reconciliation) throw error; errors.push(`${folder.path}: ${error.message}`); }
+      try {
+        // EXISTS changes the count, but not necessarily UIDNEXT. The lock alone reuses cached state.
+        if (reused && client.mailbox?.path === folder.path) await client.mailboxOpen(folder.path);
+        clearTimeout(watchdog);
+        await syncFolder(client, account, folder, aliasResult.rows);
+      } catch (error) {
+        if (account.reconciliation || !client.usable) throw error;
+        errors.push(`${folder.path}: ${error.message}`);
+      }
     }
     if (account.reconciliation) return;
     if (errors.length) throw new Error(errors.join(' / '));
-    await pool.query(
-      `UPDATE mail_accounts SET body_sync_completed_at = COALESCE(body_sync_completed_at, NOW()),
-       first_sync_completed = TRUE, status = 'connected', verification_status = 'verified',
-       sync_status = 'completed', failure_count = 0, last_error = NULL,
-       last_synced_at = NOW(), next_retry_at = NULL,
-       backfill_days = CASE WHEN date_trunc('milliseconds', sync_requested_at) IS NOT DISTINCT FROM $2::timestamptz THEN NULL ELSE backfill_days END,
-       sync_requested_at = CASE WHEN date_trunc('milliseconds', sync_requested_at) IS NOT DISTINCT FROM $2::timestamptz THEN NULL ELSE sync_requested_at END,
-       sync_locked_at = NULL, updated_at = NOW() WHERE id = $1`,
-      [account.id, account.sync_requested_at]
-    );
-    if (account.sync_requested_at || account.failure_count || !account.first_sync_completed) {
-      await audit({ actor:'worker', action:'mail_sync_completed', target:String(account.id),
-        detail: '已处理文件夹 ' + folders.length }).catch(console.error);
+    if (inboxOnly) {
+      // The periodic full scan must still run even under continuous INBOX traffic.
+      await pool.query("UPDATE mail_accounts SET sync_status='completed', sync_locked_at=NULL, updated_at=NOW() WHERE id=$1", [id]);
+    } else {
+      await completeSync(account, folders.length);
+    }
+    if (persistent) {
+      if (!client.usable) throw new Error('邮箱连接已中断');
+      sessions.listen(id);
+      retained = true;
     }
   } catch (error) {
     if (account.reconciliation) throw error;
     const classified = classifyError(error);
+    const reconnect = (reused || sessions.reconnecting(id)) && classified.status !== 'login_failed' &&
+      (client?.usable === false || classified.status === 'timeout' || error.code === 'NoConnection');
+    const delay = sessions.failed(id, reconnect);
     await pool.query(
       `UPDATE mail_accounts SET status = 'error', verification_status = $1,
        sync_status = $1, failure_count = failure_count + 1, last_error = $2,
-       next_retry_at = CASE WHEN date_trunc('milliseconds', sync_requested_at) IS NOT DISTINCT FROM $4::timestamptz THEN NOW() + INTERVAL '5 minutes' END, sync_locked_at = NULL,
-       updated_at = NOW() WHERE id = $3`,
-      [classified.status, classified.reason, account.id, account.sync_requested_at]
+       next_retry_at = CASE WHEN date_trunc('milliseconds', sync_requested_at) IS NOT DISTINCT FROM $4::timestamptz
+         THEN NOW() + ($5::text || ' seconds')::interval END, sync_locked_at = NULL, updated_at = NOW() WHERE id = $3`,
+      [classified.status, classified.reason, id, account.sync_requested_at, String(delay)]
     ).catch(console.error);
-    await audit({ actor:'worker', action:'mail_sync_failed', target:String(account.id), detail:classified.status }).catch(console.error);
+    if (reconnect) sessions.request(id, delay * 1000 + 100);
+    await audit({ actor:'worker', action:'mail_sync_failed', target:String(id), detail:classified.status }).catch(console.error);
     throw error;
   } finally {
-    if (client?.usable) await client.logout().catch(() => {});
+    clearTimeout(watchdog);
+    if (!retained && client?.usable) await client.logout().catch(() => client.close());
   }
 }
 
@@ -417,7 +459,17 @@ async function processImportQueue(synchronize = syncAccount) {
   await runScheduled(claimed.rows, item => processImportItem(item, synchronize));
 }
 
-async function processAccountQueue(pollSeconds) {
+async function processAccountQueue(pollSeconds, ids = null, sessions = imapSessions) {
+  if (ids === null) {
+    const tracked = sessions.tracked();
+    if (tracked.length) {
+      const {rows} = await pool.query(
+        `SELECT id, provider, host, port, secure, email, app_password_encrypted, oauth_refresh
+         FROM mail_accounts WHERE enabled AND NOT pending_auth AND provider <> 'api' AND id = ANY($1::bigint[])`,
+        [tracked]);
+      sessions.reconcile(rows);
+    }
+  }
   const result = await pool.query(
     `SELECT * FROM mail_accounts
      WHERE enabled = TRUE AND NOT pending_auth AND provider <> 'api'
@@ -425,17 +477,23 @@ async function processAccountQueue(pollSeconds) {
          AND i.status IN ('waiting', 'retry_wait', 'validating', 'syncing'))
        AND (next_retry_at IS NULL OR next_retry_at <= NOW())
        AND (sync_locked_at IS NULL OR sync_locked_at < NOW() - INTERVAL '10 minutes')
-       AND (sync_requested_at IS NOT NULL OR last_synced_at IS NULL
-         OR last_synced_at < NOW() - ($1::text || ' seconds')::interval)
+       AND CASE WHEN $2::bigint[] IS NOT NULL THEN id = ANY($2::bigint[])
+         ELSE sync_requested_at IS NOT NULL OR last_synced_at IS NULL
+           OR last_synced_at < NOW() - ($1::text || ' seconds')::interval END
      ORDER BY sync_requested_at DESC NULLS LAST, last_synced_at NULLS FIRST, id
      LIMIT 50`,
-    [String(pollSeconds)]
+    [String(pollSeconds), ids]
   );
-  await runScheduled(result.rows, async (account) => {
+  if (ids) {
+    const valid = new Set(result.rows.map(row => row.id));
+    for (const id of ids) if (!valid.has(id)) sessions.forget(id);
+  }
+  await runScheduled(result.rows, async account => {
+    if (!account.sync_requested_at && sessions.waitingForRetry(account.id)) return;
     try {
-      await syncAccount(account);
+      await syncAccount(account, sessions, ids !== null);
     } catch (error) {
-      console.error(`IMAP sync failed for ${account.email}:`, error.message);
+      console.error(`IMAP sync failed for account ${account.id}:`, error.message);
     }
   });
 }
@@ -488,12 +546,21 @@ async function start() {
       await cleanExpired().catch(console.error);
       cleanupCounter = 0;
     }
-    const elapsed = Date.now() - startedAt;
-    await sleep(Math.max(1000, pollSeconds * 1000 - elapsed));
+    const nextCycle = Math.max(Date.now() + 1000, startedAt + pollSeconds * 1000);
+    while (Date.now() < nextCycle) {
+      await imapSessions.wait(nextCycle - Date.now());
+      const ids = imapSessions.ready();
+      if (!ids.length) continue;
+      try { await processAccountQueue(pollSeconds, ids); }
+      catch (error) {
+        console.error('IMAP notification queue:', error.message);
+        for (const id of ids) imapSessions.request(id, 5000);
+      }
+    }
   }
 }
 
-module.exports = { syncFolder, processMessage, recoverImports, processImportQueue };
+module.exports = { syncFolder, processMessage, recoverImports, processImportQueue, processAccountQueue };
 if (require.main === module) start().catch((error) => {
   console.error(error);
   process.exit(1);

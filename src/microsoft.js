@@ -46,6 +46,7 @@ async function accessFor(row, kind) {
   const changed = await pool.query(`UPDATE ${table} SET ${column}=$1,oauth_access=$2,oauth_expires=$3 WHERE id=$4 AND ${column}=$5`,
     [auth.refresh,encrypt(auth.access),auth.expires,row.id,previous]);
   if (!changed.rowCount) throw new Error('授权已更改，请重试');
+  if (!graph) row.oauth_refresh = auth.refresh;
   return auth.access;
 }
 

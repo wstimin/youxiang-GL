@@ -30,6 +30,7 @@ test('panel artifacts have separate entry points, isolated storage and no public
     assert.equal(JSON.parse(files[prefix+'image/package.json']).version,version);
     assert.ok(files[prefix+'image/src/setup.html'] && files[prefix+'image/public/setup.js']);
     assert.ok(files[prefix+'image/src/login-entry.js']);
+    assert.ok(files[prefix+'image/src/imap-sessions.js']);
     assert.ok(files[prefix+'build-image.sh'].includes(':v'+version));
     assert.equal(worker.env_file,'./config/app.env');
     assert.equal(backup.env_file,'./config/db.env');
