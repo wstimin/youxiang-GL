@@ -82,7 +82,7 @@ test('public mail UI renders plain text bodies and seven-day history', () => {
   assert.match(html, /id="mail-list-pane"/);
   assert.match(html, /id="mail-detail"/);
   assert.match(script, /cursor: reset \? null : state\.cursor/);
-  assert.match(script, /limit: state\.filter === 'code' \? 1 : undefined/);
+  assert.match(script, /limit: state\.filter === 'code' \? 2 : undefined/);
   assert.match(script, /request\('\/api\/query\/message'/);
   assert.match(script, /querySelector\('\.public-detail-body'\)\.textContent = .*detail\.truncated.*detail\.body/);
   assert.doesNotMatch(script, /<dt>收件人<\/dt>|detail\.recipients/);
@@ -96,7 +96,7 @@ test('public mail UI renders plain text bodies and seven-day history', () => {
   assert.match(script, /copy-single-code/);
   assert.match(script, /data-open-original/);
   assert.match(script, /state.expiresAt<=Date.now\(\)/);
-  assert.match(script, /renderSingleCodeResult\(messages\[0\] \|\| null, data\.mailbox\)/);
+  assert.match(script, /renderSingleCodeResult\(messages\[0\] \|\| null, data\.mailbox, messages\[1\]\)/);
   assert.match(script, /const filter = inboxWorkspace\.dataset\.primaryPanel === 'code' \? 'code' : 'all'/);
   assert.match(script, /mailForm\.querySelector\(`\[data-mail-filter="\$\{filter\}"\]`\)/);
   assert.doesNotMatch(script, /event\.submitter/);

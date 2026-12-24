@@ -51,10 +51,10 @@ test('watch only wakes matching active subscriptions and returns no mail data', 
   }
   const watch = createCodeWatch(Connection);
   watch.register({post:(_,fn) => { handler = fn; }}, String, () => {});
-  const subscribe = async token => {
+  const subscribe = async (token,after) => {
     const res = new EventEmitter();
     res.json = res.sendStatus = value => { res.value = value; };
-    await handler({body:{tokens:[token]}},res);
+    await handler({body:{tokens:[token],after}},res);
     return res;
   };
   assert.equal((await subscribe('active')).value,503);
@@ -71,6 +71,13 @@ test('watch only wakes matching active subscriptions and returns no mail data', 
   assert.equal(current.value,undefined);
   client.emit('notification',{payload:watchTag(digest('active'))});
   assert.equal(closed.value,undefined);
-  assert.deepEqual(current.value,{changed:true});
+  await new Promise(resolve => setTimeout(resolve,130));
+  assert.deepEqual(Object.keys(current.value).sort(),['after','changed']);
+  assert.equal(current.value.changed,true);
+  await new Promise(resolve => setTimeout(resolve,5));
+  client.emit('notification',{payload:watchTag(digest('active'))});
+  const renewed = await subscribe('active', current.value.after);
+  await new Promise(resolve => setTimeout(resolve,130));
+  assert.equal(renewed.value.changed,true);
   assert.equal(current.listenerCount('close'),0);
 });

@@ -5,7 +5,15 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { Pool } = require('pg');
 
-const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+const poolSize = Number(process.env.DB_POOL_MAX);
+const pool = new Pool({
+  connectionString: process.env.DATABASE_URL,
+  max: Number.isInteger(poolSize) && poolSize > 0 ? Math.min(poolSize, 40) : 16,
+  connectionTimeoutMillis: 5000,
+  idleTimeoutMillis: 30000,
+  keepAlive: true
+});
+pool.on('error', error => console.error('Idle database connection closed', error.code));
 
 function requiredHex(name) {
   const value = process.env[name] || '';

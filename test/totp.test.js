@@ -122,16 +122,16 @@ test('public page keeps mail and TOTP in separate tabs and forms', () => {
   assert.doesNotMatch(html, /转换并保存 2FA/);
   assert.doesNotMatch(script, /已转换并同步到管理后台/);
   assert.match(html, /id="totp-view"/);
-  assert.match(html, /styles\.css\?v=120-3/);
+  assert.match(html, /styles\.css\?v=128-1/);
   assert.match(html, /vendor\/lucide\.js\?v=20260809-7/);
   assert.match(html, /code-display\.js\?v=124-1/);
-  assert.match(html, /query\.js\?v=127-1/);
+  assert.match(html, /query\.js\?v=128-1/);
   assert.match(html, /data-public-view="totp"[\s\S]*?2FA 工具/);
   assert.doesNotMatch(html, /class="twofa-mark"/);
   assert.doesNotMatch(html, /data-lucide="shield-keyhole"/);
   assert.doesNotMatch(html, /id="totp-token"/);
   assert.match(script, /request\('\/api\/query', \{/);
-  assert.match(script, /limit: state\.filter === 'code' \? 1 : undefined/);
+  assert.match(script, /limit: state\.filter === 'code' \? 2 : undefined/);
   assert.match(script, /if \(save\)[^]*?request\('\/api\/query\/totp', \{save:true/);
   assert.doesNotMatch(script.slice(script.indexOf('async function refreshTotps'),script.indexOf('const lastPanelView')), /request\(|fetch\(/);
   assert.match(script, /const activeTotps = new Map\(\)/);
@@ -159,8 +159,7 @@ test('public mail lookup supports bounded batches and automatic refresh', () => 
   assert.match(batchRoute, /address: alias\.address/);
   assert.match(batchRoute, /sender: publicSenderName\(alias\.sender\)/);
   assert.match(batchRoute, /status: message \? 'received' : 'waiting'/);
-  assert.match(batchRoute, /status: 'invalid'/);
-  assert.match(batchRoute, /status: 'invalid_format'/);
+  assert.match(batchRoute, /status: hash \? 'invalid' : 'invalid_format'/);
   assert.doesNotMatch(batchRoute, /rateLimit\(|failureGuard\(/);
   assert.match(batchRoute, /refreshAfterSeconds: 15/);
   assert.doesNotMatch(batchRoute, /token_encrypted|SELECT[^\n]*address[^\n]*token_encrypted/);
@@ -174,7 +173,7 @@ test('public mail lookup supports bounded batches and automatic refresh', () => 
   assert.match(script, /splitQueryTokens\(tokens\)/);
   assert.match(script, /setTimeout\(\(\) => refreshMailBatch\(\)/);
   assert.match(script, /let activeMailBatchTokens = \[\]/);
-  assert.match(script, /function renderSingleCodeResult\(message, mailbox\)/);
+  assert.match(script, /function renderSingleCodeResult\(message, mailbox, previous\)/);
   assert.match(html, /id="mail-batch-toolbar" class="batch-result-toolbar hidden"/);
   assert.match(html, />接收结果<\/span>/);
   assert.doesNotMatch(html, /全部展开/);

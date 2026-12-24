@@ -134,6 +134,30 @@ test('mail lifecycle in isolated PostgreSQL', async t => {
     assert.equal(await cursor(),5);
   });
   const batch = async keyword => (await call('query/batch', { tokens: [token], keyword })).results[0];
+  await t.test('coalesced queries keep scopes, history, order, pagination and per-request audits', async () => {
+    const count = async () => (await one("SELECT count(*)::int n FROM audit_logs WHERE action LIKE 'query_batch%'")).n;
+    const before = await count();
+    const tokens = [token, 'invalid', token];
+    const [codes, inbox, filtered, other] = await Promise.all([
+      call('query/batch', {tokens,includePrevious:true}),
+      call('query/batch-inbox', {tokens,limitPerMailbox:1}),
+      call('query/batch-inbox', {tokens,keyword:'Project1'}),
+      call('query/batch', {tokens:[token],keyword:'Project2',includePrevious:true})
+    ]);
+    assert.equal(await count(),before+4);
+    assert.equal(codes.results[0].message.code,'123452');
+    assert.equal(codes.results[2].previous.code,'123451');
+    assert.equal(other.results[0].previous,undefined);
+    assert.equal(codes.results[1].status,'invalid_format');
+    assert.equal(inbox.results[1].mailbox,null);
+    assert.equal(inbox.results[2].messages.length,1);
+    assert.equal(inbox.results[0].mailbox.matchedMessages,2);
+    assert.equal(filtered.results[0].mailbox.matchedMessages,1);
+    assert.ok(inbox.results[0].nextCursor);
+    const page = await call('query/batch-inbox',{tokens:[token],cursor:inbox.results[0].nextCursor});
+    assert.equal(page.results[0].messages[0].id,filtered.results[0].messages[0].id);
+    assert.equal(page.results[0].nextCursor,null);
+  });
   assert.equal((await batch('Project1')).message.code, '123451');
   assert.equal((await batch('missing')).status, 'waiting');
   assert.equal((await call('admin/state')).trend.at(-1).count, 2);

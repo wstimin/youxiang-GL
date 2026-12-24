@@ -485,6 +485,8 @@ app.post('/api/query/message', async (req, res, next) => {
   } catch (error) { next(error); }
 });
 
+const {batchReader, auditBatch} = require('./batch');
+
 app.post('/api/query/batch', async (req, res, next) => {
   noStore(res);
   const ip = extractClientIp(req);
@@ -499,9 +501,25 @@ app.post('/api/query/batch', async (req, res, next) => {
     const keyword = String(req.body.keyword || '').trim().slice(0, 120);
     const tokens = req.body.tokens.map(normalizePublicToken);
     const tokenDigests = tokens.map((token) => token ? digest(token) : null);
-    const searchableDigests = [...new Set(tokenDigests.filter(Boolean))];
-    const matched = searchableDigests.length ? await pool.query(
-       `SELECT a.id, a.address, a.token_digest,
+    const matches = await readCodes(tokenDigests, keyword, req.body.includePrevious === true);
+    const results = tokenDigests.map((hash, index) => {
+      const match = matches.get(hash);
+      if (!match) return { index, status: hash ? 'invalid' : 'invalid_format', message: null };
+      return { index, ...match };
+    });
+    const invalidCount = results.filter((item) => item.status === 'invalid' || item.status === 'invalid_format').length;
+    await auditBatch({
+      action: invalidCount === results.length ? 'query_batch_failed' : 'query_batch_success',
+      ip,
+      detail: `requested=${results.length};invalid=${invalidCount}`
+    });
+    return res.json({ results, refreshAfterSeconds: 15 });
+  } catch (error) { next(error); }
+});
+
+const readCodes = batchReader(async (hashes, keyword, includePrevious) => {
+  const {rows} = await pool.query(
+    `SELECT a.id, a.address, a.token_digest,
          v.id AS message_id, v.sender, v.subject, v.mailbox_paths, v.code_encrypted, v.received_at, v.expires_at
        FROM aliases a
        LEFT JOIN LATERAL (
@@ -509,42 +527,31 @@ app.post('/api/query/batch', async (req, res, next) => {
          FROM mail_messages
          WHERE alias_id = a.id AND mail_expires_at > NOW() AND code_expires_at > NOW() AND code_encrypted IS NOT NULL
            AND ($2 = '' OR sender ILIKE '%' || $2 || '%' OR subject ILIKE '%' || $2 || '%' OR body_preview ILIKE '%' || $2 || '%')
-         ORDER BY received_at DESC, id DESC LIMIT 1
+         ORDER BY received_at DESC, id DESC LIMIT $3
        ) v ON TRUE
        WHERE a.token_digest = ANY($1::text[]) AND a.enabled = TRUE
-         AND (a.token_expires_at IS NULL OR a.token_expires_at > NOW())`,
-      [searchableDigests, keyword]
-    ) : { rows: [] };
-    const aliasesByDigest = new Map(matched.rows.map((row) => [row.token_digest, row]));
-    const results = tokens.map((_token, index) => {
-      const alias = aliasesByDigest.get(tokenDigests[index]);
-      if (!tokens[index]) return { index, status: 'invalid_format', message: null };
-      if (!alias) return { index, status: 'invalid', message: null };
-      const message = alias.message_id ? {
-        id: alias.message_id,
-        code: decrypt(alias.code_encrypted),
-        sender: publicSenderName(alias.sender),
-        subject: alias.subject,
-        folders: Array.isArray(alias.mailbox_paths) ? alias.mailbox_paths : [],
-        receivedAt: alias.received_at,
-        expiresAt: alias.expires_at
-      } : null;
-      return {
-        index,
-        address: alias.address,
-        status: message ? 'received' : 'waiting',
-        message
-      };
+         AND (a.token_expires_at IS NULL OR a.token_expires_at > NOW())
+       ORDER BY a.id, v.received_at DESC, v.id DESC`,
+    [hashes, keyword, includePrevious ? 2 : 1]
+  );
+  const results = new Map();
+  for (const alias of rows) {
+    const message = alias.message_id ? {
+      id: alias.message_id,
+      code: decrypt(alias.code_encrypted),
+      sender: publicSenderName(alias.sender),
+      subject: alias.subject,
+      folders: Array.isArray(alias.mailbox_paths) ? alias.mailbox_paths : [],
+      receivedAt: alias.received_at,
+      expiresAt: alias.expires_at
+    } : null;
+    const latest = results.get(alias.token_digest);
+    if (latest) latest.previous = message;
+    else results.set(alias.token_digest, {
+      address: alias.address, status: message ? 'received' : 'waiting', message
     });
-    const invalidCount = results.filter((item) => item.status === 'invalid' || item.status === 'invalid_format').length;
-    await audit({
-      actor: 'public',
-      action: invalidCount === results.length ? 'query_batch_failed' : 'query_batch_success',
-      ip,
-      detail: `requested=${results.length};invalid=${invalidCount}`
-    });
-    return res.json({ results, refreshAfterSeconds: 15 });
-  } catch (error) { next(error); }
+  }
+  return results;
 });
 
 app.post('/api/query/batch-inbox', async (req, res, next) => {
@@ -567,100 +574,70 @@ app.post('/api/query/batch-inbox', async (req, res, next) => {
       return res.status(400).json({ error: '批量续页时每次只能加载一个邮箱' });
     }
     const tokenDigests = tokens.map((token) => token ? digest(token) : null);
-    const searchableDigests = [...new Set(tokenDigests.filter(Boolean))];
-    const matched = searchableDigests.length ? await pool.query(
-      `SELECT a.id, a.address, a.token_digest,
-              ma.enabled AS account_enabled, ma.status AS account_status,
-              ma.last_synced_at, ma.last_checked_at
-       FROM aliases a
-       JOIN mail_accounts ma ON ma.id = a.mail_account_id
-       WHERE a.token_digest = ANY($1::text[]) AND a.enabled = TRUE
-         AND (a.token_expires_at IS NULL OR a.token_expires_at > NOW())`,
-      [searchableDigests]
-    ) : { rows: [] };
-    const aliasesByDigest = new Map(matched.rows.map((row) => [row.token_digest, row]));
-    const aliases = [...new Map(matched.rows.map((row) => [row.id, row])).values()];
-    const aliasIds = aliases.map((alias) => alias.id);
-    const runtimeResult = await pool.query(
-      `SELECT status, refresh_seconds AS refresh,
-              heartbeat_at > NOW() - ($1::text || ' seconds')::interval AS fresh
-       FROM system_settings LEFT JOIN runtime_status ON service = 'worker'`,
-      [String(workerFreshSeconds)]
-    );
-    const runtime = runtimeResult.rows[0];
-
-    let messageRows = [];
-    let statsRows = [];
-    if (aliasIds.length) {
-      const [messagesResult, statsResult] = await Promise.all([
-        pool.query(
-          `SELECT id, alias_id, sender, subject, body_preview, received_at, received_at::text AS cursor_time
-           FROM (
-             SELECT id, alias_id, sender, subject, body_preview, received_at,
-                    ROW_NUMBER() OVER (PARTITION BY alias_id ORDER BY received_at DESC, id DESC) AS row_number
-             FROM mail_messages
-             WHERE alias_id = ANY($1::bigint[]) AND mail_expires_at > NOW()
-               AND ($2 = '' OR sender ILIKE '%' || $2 || '%' OR subject ILIKE '%' || $2 || '%'
-                    OR body_preview ILIKE '%' || $2 || '%')
-               AND ($4::timestamptz IS NULL OR (received_at, id) < ($4::timestamptz, $5::bigint))
-           ) recent
-           WHERE row_number <= $3::int + 1
-           ORDER BY alias_id, received_at DESC, id DESC`,
-          [aliasIds, keyword, limitPerMailbox, cursor.receivedAt, cursor.id]
-        ),
-        pool.query(
-          `SELECT alias_id,
-                  COUNT(*)::int AS total_count,
-                  COUNT(*) FILTER (
-                    WHERE $2 = '' OR sender ILIKE '%' || $2 || '%' OR subject ILIKE '%' || $2 || '%'
-                          OR body_preview ILIKE '%' || $2 || '%'
-                  )::int AS matched_count,
-                  MAX(received_at) AS latest_received_at
-           FROM mail_messages
-           WHERE alias_id = ANY($1::bigint[]) AND mail_expires_at > NOW()
-           GROUP BY alias_id`,
-          [aliasIds, keyword]
-        )
-      ]);
-      messageRows = messagesResult.rows;
-      statsRows = statsResult.rows;
-    }
-    const messageRowsByAlias = new Map();
-    for (const row of messageRows) {
-      if (!messageRowsByAlias.has(row.alias_id)) messageRowsByAlias.set(row.alias_id, []);
-      messageRowsByAlias.get(row.alias_id).push(row);
-    }
-    const statsByAlias = new Map(statsRows.map((row) => [row.alias_id, row]));
-    const results = tokens.map((_token, index) => {
-      const alias = aliasesByDigest.get(tokenDigests[index]);
-      if (!tokens[index]) return { index, status: 'invalid_format', mailbox: null, messages: [], nextCursor: null };
-      if (!alias) return { index, status: 'invalid', mailbox: null, messages: [], nextCursor: null };
-      const stats = statsByAlias.get(alias.id) || {
-        total_count: 0, matched_count: 0, latest_received_at: null
-      };
-      const aliasMessageRows = messageRowsByAlias.get(alias.id) || [];
-      const visibleRows = aliasMessageRows.slice(0, limitPerMailbox);
-      const messages = visibleRows.map(publicMailMessageResponse);
-      const lastRow = visibleRows.at(-1);
-      const mailbox = publicMailboxResponse(alias, stats, runtime);
-      mailbox.matchedMessages = stats.matched_count;
-      return {
-        index,
-        status: messages.length ? 'ready' : 'empty',
-        mailbox,
-        messages,
-        nextCursor: aliasMessageRows.length > limitPerMailbox && lastRow ? makePublicCursor(lastRow) : null
-      };
+    const matches = await readInbox(tokenDigests, keyword, limitPerMailbox, cursor.receivedAt, cursor.id);
+    const results = tokenDigests.map((hash, index) => {
+      const match = matches.get(hash);
+      if (!match) return { index, status: hash ? 'invalid' : 'invalid_format', mailbox: null, messages: [], nextCursor: null };
+      return { index, ...match };
     });
     const invalidCount = results.filter((item) => item.status === 'invalid' || item.status === 'invalid_format').length;
-    await audit({
-      actor: 'public',
+    await auditBatch({
       action: invalidCount === results.length ? 'query_batch_inbox_failed' : 'query_batch_inbox_success',
       ip,
       detail: `requested=${results.length};invalid=${invalidCount};keyword=${keyword ? 'yes' : 'no'}`
     });
     return res.json({ results, keyword, limitPerMailbox });
   } catch (error) { next(error); }
+});
+
+const readInbox = batchReader(async (hashes, keyword, limitPerMailbox, before, beforeId) => {
+  const {rows} = await pool.query(
+    `SELECT a.token_digest, a.address, ma.enabled AS account_enabled, ma.status AS account_status,
+            ma.last_synced_at, ma.last_checked_at, rt.fresh, rt.refresh,
+            stats.total_count, stats.matched_count, stats.latest_received_at, m.*
+     FROM aliases a JOIN mail_accounts ma ON ma.id = a.mail_account_id
+     LEFT JOIN (
+       SELECT refresh_seconds AS refresh, heartbeat_at > NOW() - $6::int * interval '1 second' AS fresh
+       FROM system_settings LEFT JOIN runtime_status ON service = 'worker'
+     ) rt ON TRUE
+     CROSS JOIN LATERAL (
+       SELECT COUNT(*)::int AS total_count, MAX(received_at) AS latest_received_at,
+              COUNT(*) FILTER (WHERE $2 = '' OR sender ILIKE '%' || $2 || '%' OR subject ILIKE '%' || $2 || '%'
+                              OR body_preview ILIKE '%' || $2 || '%')::int AS matched_count
+       FROM mail_messages WHERE alias_id = a.id AND mail_expires_at > NOW()
+     ) stats
+     LEFT JOIN LATERAL (
+       SELECT id, sender, subject, body_preview, received_at, received_at::text AS cursor_time
+       FROM mail_messages
+       WHERE alias_id = a.id AND mail_expires_at > NOW()
+         AND ($2 = '' OR sender ILIKE '%' || $2 || '%' OR subject ILIKE '%' || $2 || '%' OR body_preview ILIKE '%' || $2 || '%')
+         AND ($4::timestamptz IS NULL OR (received_at, id) < ($4::timestamptz, $5::bigint))
+       ORDER BY received_at DESC, id DESC LIMIT $3::int + 1
+     ) m ON TRUE
+     WHERE a.token_digest = ANY($1::text[]) AND a.enabled = TRUE
+       AND (a.token_expires_at IS NULL OR a.token_expires_at > NOW())
+     ORDER BY a.id, m.received_at DESC, m.id DESC`,
+    [hashes, keyword, limitPerMailbox, before, beforeId, workerFreshSeconds]
+  );
+  const grouped = new Map();
+  for (const row of rows) {
+    if (!grouped.has(row.token_digest)) grouped.set(row.token_digest, []);
+    grouped.get(row.token_digest).push(row);
+  }
+  const results = new Map();
+  for (const [hash, items] of grouped) {
+    const [alias] = items;
+    const {fresh, refresh, total_count, latest_received_at, matched_count} = alias;
+    const mailbox = publicMailboxResponse(alias, {total_count, latest_received_at}, {fresh, refresh});
+    mailbox.matchedMessages = matched_count;
+    const visible = alias.id ? items.slice(0, limitPerMailbox) : [];
+    results.set(hash, {
+      status: visible.length ? 'ready' : 'empty',
+      mailbox, messages: visible.map(publicMailMessageResponse),
+      nextCursor: items.length > limitPerMailbox ? makePublicCursor(visible.at(-1)) : null
+    });
+  }
+  return results;
 });
 
 app.post('/api/query/totp', async (req, res, next) => {
@@ -1490,6 +1467,10 @@ registerLoginEntry(app, adminApi, adminNetwork, async (req,res)=>{
 });
 
 app.use((error, req, res, _next) => {
+  if (error.code === 'BATCH_BUSY') {
+    noStore(res);
+    return res.set('Retry-After','1').status(503).json({error:'查询繁忙，请稍后重试'});
+  }
   if (res.headersSent) return _next(error);
   console.error('Request failed', req.method, req.route?.path, error.code || error.name);
   noStore(res);
@@ -1524,7 +1505,9 @@ async function start() {
     const now = Date.now();
     for (const [key, value] of rateBuckets) if (value.resetAt <= now) rateBuckets.delete(key);
   }, 10 * 60 * 1000).unref();
-  app.listen(port, '0.0.0.0', () => console.log(`Web server listening on port ${port}`));
+  const server = app.listen(port, '0.0.0.0', 4096, () => console.log(`Web server listening on port ${port}`));
+  // Reuse HTTP connections across the 15 s refresh and 22 s notification cycles.
+  server.keepAliveTimeout = 30000;
 }
 
 module.exports = app;

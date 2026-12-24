@@ -23,7 +23,7 @@ for (const mode of ['batch','batch-inbox']) {
         running--;
         if (part === 1) {
           if (failure === 'incomplete') return {results:[]};
-          if (failure !== 'temporary' || attempts[part] === 1) {
+          if (failure !== 'temporary' || attempts[part] <= 3) {
             throw Object.assign(new Error('unavailable'),{status:failure==='invalid' ? 400 : 503});
           }
         }
@@ -31,8 +31,8 @@ for (const mode of ['batch','batch-inbox']) {
       };
       const load = vm.runInNewContext(helpers+'\nrequestBatchTokens',{request,setTimeout:setImmediate});
       const {results,failed} = await load('/api/query/'+mode,tokens,{keyword:'sample'});
-      assert.equal(peak,2);
-      assert.deepEqual(attempts,[1,failure==='invalid' ? 1 : 2,1]);
+      assert.equal(peak,1);
+      assert.deepEqual(attempts,[1,failure==='invalid' ? 1 : 4,1]);
       assert.equal(failed,failure==='temporary' ? 0 : 50);
       assert.equal(results.length,120);
       results.forEach((item,i) => {

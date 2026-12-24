@@ -2,6 +2,7 @@
 
 const {Client} = require('pg');
 const {pool, digest} = require('./lib');
+const {batchReader} = require('./batch');
 
 // Only a change signal crosses the notification channel. The browser must
 // still query with the current key and filters to see any message.
@@ -11,11 +12,22 @@ function watchTag(tokenDigest) {
 
 function createCodeWatch(ClientType = Client) {
   const pending = new Set();
+  const recent = new Map();
+  const activeTags = batchReader(async hashes => {
+    const {rows} = await pool.query(
+      `SELECT token_digest FROM aliases WHERE enabled AND token_digest=ANY($1::text[])
+         AND (token_expires_at IS NULL OR token_expires_at>NOW())`, [hashes]);
+    return rows.map(row => [row.token_digest, watchTag(row.token_digest)]);
+  });
   let connected = false;
 
   function notify(tag) {
+    // Cover changes during authorization or while the browser renews a watch.
+    recent.delete(tag);
+    recent.set(tag, Date.now());
+    if (recent.size > 4096) recent.delete(recent.keys().next().value);
     for (const waiter of pending) {
-      if (waiter.tags.has(tag)) waiter.finish(true);
+      if (waiter.tags.has(tag)) waiter.wake();
     }
   }
 
@@ -42,29 +54,35 @@ function createCodeWatch(ClientType = Client) {
       noStore(res);
       const tokens = req.body?.tokens;
       if (!Array.isArray(tokens) || !tokens.length || tokens.length > 500) return res.sendStatus(400);
-      if (!connected || pending.size >= 500) return res.sendStatus(503);
-      const hashes = [...new Set(tokens.map(normalizeToken).filter(Boolean).map(digest))];
-      const {rows} = await pool.query(
-        `SELECT token_digest FROM aliases WHERE enabled AND token_digest=ANY($1::text[])
-           AND (token_expires_at IS NULL OR token_expires_at>NOW())`, [hashes]);
+      if (!connected || pending.size >= 1000) return res.sendStatus(503);
+      const start = Date.now();
+      const after = Number(req.body.after);
+      const since = after > start - 30000 && after <= start ? after : start - 1;
+      const active = await activeTags(tokens.map(normalizeToken).filter(Boolean).map(digest));
       if (res.destroyed) return;
-      if (!rows.length) return res.sendStatus(401);
-      if (!connected || pending.size >= 500) return res.sendStatus(503);
+      if (!active.size) return res.sendStatus(401);
+      if (!connected || pending.size >= 1000) return res.sendStatus(503);
+      let wakeTimer;
       const waiter = {
-        tags:new Set(rows.map(row => watchTag(row.token_digest))),
+        tags:new Set(active.values()),
+        wake() {
+          if (!wakeTimer) wakeTimer = setTimeout(() => waiter.finish(true), 100);
+        },
         finish(changed) {
           cancel();
           res.off('close', cancel);
-          if (!res.destroyed) res.json({changed});
+          if (!res.destroyed) res.json({changed, after:Date.now()});
         }
       };
       function cancel() {
         clearTimeout(timer);
+        clearTimeout(wakeTimer);
         pending.delete(waiter);
       }
       const timer = setTimeout(() => waiter.finish(false), 22000);
       res.once('close',cancel);
       pending.add(waiter);
+      if ([...waiter.tags].some(tag => recent.get(tag) > since)) waiter.wake();
     });
   }
   return {register,listen};

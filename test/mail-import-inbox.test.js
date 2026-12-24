@@ -164,16 +164,16 @@ test('batch inbox searches seven-day mail in a three-pane workspace by full mail
 
   assert.match(batchInboxRoute, /req\.body\.tokens\.length > 50/);
   assert.match(batchInboxRoute, /req\.body\.tokens\.map\(normalizePublicToken\)/);
-  assert.match(batchInboxRoute, /status: 'invalid_format'/);
+  assert.match(batchInboxRoute, /status: hash \? 'invalid' : 'invalid_format'/);
   assert.doesNotMatch(batchInboxRoute, /rateLimit\(|failureGuard\(/);
   assert.match(batchInboxRoute, /a\.token_digest = ANY\(\$1::text\[\]\)/);
   assert.match(batchInboxRoute, /mail_expires_at > NOW\(\)/);
   assert.match(batchInboxRoute, /sender ILIKE[\s\S]*subject ILIKE[\s\S]*body_preview ILIKE/);
-  assert.match(batchInboxRoute, /ROW_NUMBER\(\) OVER \(PARTITION BY alias_id/);
-  assert.match(batchInboxRoute, /row_number <= \$3::int \+ 1/);
+  assert.match(batchInboxRoute, /LEFT JOIN LATERAL/);
+  assert.match(batchInboxRoute, /ORDER BY received_at DESC, id DESC LIMIT \$3::int \+ 1/);
   assert.doesNotMatch(batchInboxRoute, /verificationModeEnabled\(\)|status\(403\)/);
-  assert.match(batchInboxRoute, /mailbox = publicMailboxResponse\(alias, stats, runtime\)/);
-  assert.match(batchInboxRoute, /mailbox\.matchedMessages = stats\.matched_count/);
+  assert.match(batchInboxRoute, /mailbox = publicMailboxResponse\(alias, \{total_count, latest_received_at\}, \{fresh, refresh\}\)/);
+  assert.match(batchInboxRoute, /mailbox\.matchedMessages = matched_count/);
   assert.match(batchInboxRoute, /nextCursor:/);
   assert.match(server, /address: alias\.address/);
   assert.doesNotMatch(server, /maskEmail\(alias\.address\)/);

@@ -225,6 +225,10 @@ function remainingLabel(seconds) {
 
 function updateTimers() {
   const codeState = mailStates.code;
+  if (codeState.previousUntil <= Date.now()) {
+    singleCodeResult.querySelector('.previous-code')?.remove();
+    codeState.previousUntil = codeState.previousId = undefined;
+  }
   if (codeState.expiresAt) {
     const left = Math.ceil((codeState.expiresAt - Date.now()) / 1000);
     if (left <= 0) renderSingleCodeResult(null, codeState.mailbox);
@@ -281,20 +285,22 @@ function stopCodeWatch() {
 
 async function listenForCodes(watch, tokens) {
   let retry = 1000;
+  let after;
   while (watch === codeWatch) {
     const controller = new AbortController();
     const abort = () => controller.abort();
     const timeout = setTimeout(abort, 28000);
     watch.controller.signal.addEventListener('abort', abort);
     try {
-      const result = await request('/api/query/watch', {tokens}, controller.signal);
+      const result = await request('/api/query/watch', {tokens, after}, controller.signal);
+      after = result.after;
       if (watch !== codeWatch) return;
       if (result.changed) queueCodeUpdate();
       retry = 1000;
     } catch (error) {
       if (watch !== codeWatch) return;
       if (error.status === 401) { queueCodeUpdate(); return; }
-      await new Promise(resolve => setTimeout(resolve, retry));
+      await new Promise(resolve => setTimeout(resolve, retry + Math.random() * 500));
       retry = Math.min(retry * 2, 15000);
     } finally {
       clearTimeout(timeout);
@@ -310,7 +316,7 @@ function hasBatchReceivers() {
 function syncCodeWatch() {
   const view = inboxWorkspace.dataset.view;
   const batch = view === 'batch';
-  const source = batch ? (hasBatchReceivers() && activeMailBatchTokens) :
+  const source = batch ? ((mailBatchRefreshInFlight || hasBatchReceivers()) && activeMailBatchTokens) :
     view === 'mail' && mailState.filter === 'code' && mailState.resultsVisible ? mailState.token : null;
   if (!source || !source.length || document.hidden) return stopCodeWatch();
   if (codeWatch?.source === source) return;
@@ -355,7 +361,7 @@ async function pollForNewMail(refreshSeconds = 15, state = mailState) {
     const data = await request('/api/query', {
       token,
       cursor: null,
-      limit: 1,
+      limit: state.filter === 'code' ? 2 : 1,
       ...mailFilters(state)
     });
     if (token !== state.token || requestId !== state.requestId) return;
@@ -366,7 +372,7 @@ async function pollForNewMail(refreshSeconds = 15, state = mailState) {
     const latestMessage = data.messages?.[0] || null;
     const latestId = Number(latestMessage?.id || 0) || null;
     if (state.filter === 'code') {
-      renderSingleCodeResult(latestMessage, data.mailbox);
+      renderSingleCodeResult(latestMessage, data.mailbox, data.messages?.[1]);
       state.latestId = latestId;
       state.lastRefreshAt = new Date().toISOString();
       if (state === mailState) setRefreshLabel(state);
@@ -505,11 +511,20 @@ function renderMessageItem(message) {
   </button>`;
 }
 
-function renderSingleCodeResult(message, mailbox) {
-  [message] = displayCodes([message], 'single');
+function previousCodeDetails(previous) {
+  if (!previous) return '';
+  return `<details class="previous-code"><summary>上一条 · ${escapeHtml(formatMailDate(previous.receivedAt,true))}</summary>
+    <span>${escapeHtml(previous.code)}</span> · ${escapeHtml(previous.sender || '未知发件人')}</details>`;
+}
+
+function renderSingleCodeResult(message, mailbox, previous) {
+  [message, previous] = displayCodes([message, previous], 'single');
+  if (!message) previous = null;
   const received = Boolean(message);
   const state = mailStates.code;
-  if (state.displayedId === (message?.id ?? null)) return;
+  if (state.displayedId === (message?.id ?? null) && state.previousId === previous?.id) return;
+  state.previousId = previous?.id;
+  state.previousUntil = previous?.displayUntil;
   state.displayedId = message?.id ?? null;
   state.expiresAt = message?.displayUntil || 0;
   singleCodeState.className = `batch-inbox-state ${received ? 'ready' : 'empty'}`;
@@ -526,6 +541,7 @@ function renderSingleCodeResult(message, mailbox) {
     </button>
     <div class="code-meta"><span data-expiry></span><time>${escapeHtml(formatMailDate(message.receivedAt,true))}</time></div>
     <small>${escapeHtml(message.sender || '未知发件人')}</small>
+    ${previousCodeDetails(previous)}
     <button type="button" class="btn btn-secondary" data-open-original>查看原邮件</button>
   </section>`;
   updateTimers();
@@ -572,14 +588,14 @@ async function loadMessages({ reset = false, unlock = false, search = false, sta
     const data = await request('/api/query', {
       token,
       cursor: reset ? null : state.cursor,
-      limit: state.filter === 'code' ? 1 : undefined,
+      limit: state.filter === 'code' ? 2 : undefined,
       ...mailFilters(state)
     });
     if (requestId !== state.requestId) return false;
     const messages = Array.isArray(data.messages) ? data.messages : [];
     updateMailbox(data, state);
     if (state.filter === 'code') {
-      renderSingleCodeResult(messages[0] || null, data.mailbox);
+      renderSingleCodeResult(messages[0] || null, data.mailbox, messages[1]);
       state.cursor = null;
     } else {
       const scrollTop = search ? 0 : mailListPane.scrollTop;
@@ -692,29 +708,36 @@ function splitQueryTokens(tokens, size = 50) {
 async function requestBatchTokens(url, tokens, extra = {}) {
   const results = tokens.map((_,index) => ({index,status:'unavailable',message:null,messages:[]}));
   const batches = splitQueryTokens(tokens);
-  const jobs = batches.entries();
-  async function run() {
-    for (const [batchIndex,batch] of jobs) {
+  const isCode = url === '/api/query/batch';
+  // Keep one group in flight per page. Complete healthy groups before retrying failures.
+  if (batches.length > 1) await new Promise(resolve => setTimeout(resolve, Math.random() * 250));
+  let pending = Array.from(batches.keys());
+  const retryUntil = new Map();
+  for (let attempt = 0; pending.length && attempt < 4; attempt++) {
+    const retry = [];
+    for (const batchIndex of pending) {
+      if (attempt && Date.now() >= retryUntil.get(batchIndex)) continue;
+      if (!attempt) retryUntil.set(batchIndex, Date.now() + 20000);
+      const batch = batches[batchIndex];
       const offset = batchIndex * 50;
-      for (let attempt = 0; attempt < 2; attempt++) {
-        try {
-          const data = await request(url, { ...extra, tokens: batch });
-          if (!Array.isArray(data.results) || data.results.length !== batch.length ||
-              !data.results.every((item,index) => item?.index === index && item.status)) {
-            throw new Error('批量查询结果不完整');
-          }
-          for (const item of data.results) results[offset+item.index] = {...item,index:offset+item.index};
-          break;
-        } catch (error) {
-          const temporary = !error.status || error.status >= 500 || [408,429].includes(error.status);
-          if (attempt || !temporary) break;
-          await new Promise(resolve => setTimeout(resolve, 400 + Math.random()*300));
+      try {
+        const data = await request(url, { ...extra, tokens: batch, includePrevious: isCode });
+        if (!Array.isArray(data.results) || data.results.length !== batch.length ||
+            !data.results.every((item,index) => item?.index === index && item.status)) {
+          throw new Error('批量查询结果不完整');
         }
+        for (const item of data.results) results[offset+item.index] = {...item,index:offset+item.index};
+      } catch (error) {
+        const temporary = !error.status || error.status >= 500 || [408,429].includes(error.status);
+        if (temporary && Date.now() < retryUntil.get(batchIndex)) retry.push(batchIndex);
       }
     }
+    pending = retry;
+    if (pending.length && attempt < 3) {
+      const delay = (400 + Math.random() * 600) * 2 ** attempt;
+      await new Promise(resolve => setTimeout(resolve, delay));
+    }
   }
-  // Bound simultaneous requests per page. A failed group keeps its original positions.
-  await Promise.all([run(),run()]);
   return {results, failed:results.filter(item => item.status === 'unavailable').length};
 }
 
@@ -730,7 +753,7 @@ function renderBatchRow(item) {
   return `<section class="batch-result-row batch-${item.status}">
       <div class="batch-result-identity"><span class="batch-row-index">${item.index + 1}</span><div><strong>${escapeHtml(item.address || `查询项 ${item.index + 1}`)}</strong><small data-batch-expiry>${item.address ? '验证码对应邮箱' : '独立查询密钥'}</small></div></div>
       <div class="batch-result-state">${mailBatchStatus(item)}</div>
-      <div class="batch-result-code">${item.message ? `<strong>${escapeHtml(item.message.code)}</strong><small>发件人：${escapeHtml(item.message.sender || '未知发件人')}</small>` : `<strong>------</strong><small>${item.status === 'unavailable' ? '本次查询失败，将自动重试' : item.status === 'invalid_format' ? '请使用 cv_ 密钥或邮箱--密钥格式' : item.status === 'invalid' ? '查询密钥不存在或已失效' : activeBatchKeyword ? '暂无匹配的有效验证码' : '等待最新验证码'}</small>`}</div>
+      <div class="batch-result-code">${item.message ? `<strong>${escapeHtml(item.message.code)}</strong><small>发件人：${escapeHtml(item.message.sender || '未知发件人')}</small>` : `<strong>------</strong><small>${item.status === 'unavailable' ? '本次查询失败，将自动重试' : item.status === 'invalid_format' ? '请使用 cv_ 密钥或邮箱--密钥格式' : item.status === 'invalid' ? '查询密钥不存在或已失效' : activeBatchKeyword ? '暂无匹配的有效验证码' : '等待最新验证码'}</small>`}${previousCodeDetails(item.previous)}</div>
       <div class="batch-result-action">${item.message ? `<button class="btn btn-secondary btn-icon" type="button" data-copy-batch-code="${item.index}" title="复制验证码" aria-label="复制验证码"><i data-lucide="copy" class="icon"></i></button>` : ''}</div>
     </section>`;
 }
@@ -742,7 +765,7 @@ function updateBatchTimers() {
   for (const item of displayedBatch) {
     if (!item.message) continue;
     const left = Math.ceil((item.message.displayUntil - now) / 1000);
-    if (left <= 0) expired = true;
+    if (left <= 0 || item.previous?.displayUntil <= now) expired = true;
     else if (inboxWorkspace.dataset.view === 'batch') item.label.textContent = remainingLabel(left);
   }
   if (expired) renderMailBatch({results:displayedBatch});
@@ -750,8 +773,9 @@ function updateBatchTimers() {
 
 function renderMailBatch(data) {
   const codes = displayCodes(data.results.map(item => item.message), 'batch');
+  const previous = displayCodes(data.results.map(item => item.previous), 'batch');
   const rows = data.results.map(({index,address,status},i) => ({
-    index,address,status:status==='received' && !codes[i] ? 'waiting' : status,message:codes[i]
+    index,address,status:status==='received' && !codes[i] ? 'waiting' : status,message:codes[i],previous:codes[i] ? previous[i] : null
   }));
   const received = rows.filter(item => item.status === 'received').length;
   const failed = rows.filter(item => item.status === 'unavailable').length;
@@ -765,7 +789,7 @@ function renderMailBatch(data) {
   for (const [i,item] of rows.entries()) {
     const old = displayedBatch[i];
     if (reset) list.insertAdjacentHTML('beforeend',renderBatchRow(item));
-    else if (old.status !== item.status || old.address !== item.address || old.message?.id !== item.message?.id) {
+    else if (old.status !== item.status || old.address !== item.address || old.message?.id !== item.message?.id || old.previous?.id !== item.previous?.id) {
       list.children[i].outerHTML = renderBatchRow(item);
       changed = true;
     }
@@ -819,9 +843,10 @@ async function refreshMailBatch() {
   } catch (error) {
     if (tokens === activeMailBatchTokens) mailBatchErrorBox.textContent = error.message;
   } finally {
+    if (tokens !== activeMailBatchTokens) return;
     mailBatchRefreshInFlight = false;
     if (refreshButton) refreshButton.disabled = false;
-    if (tokens === activeMailBatchTokens) scheduleBatchRefresh();
+    scheduleBatchRefresh();
   }
 }
 
@@ -951,13 +976,15 @@ async function loadBatchInbox({ preserveSelection = true, errorBox = batchInboxE
   errorBox.textContent = '';
   batchInboxStatus.textContent = '正在查询邮件…';
   refreshBatchInboxButton.disabled = true;
+  const tokens = activeBatchInboxTokens;
   const previousItem = selectedBatchInboxItem();
   const previousAddress = previousItem?.mailbox?.address || '';
   const previousIndex = batchInboxState.selectedMailboxIndex;
   const previousMessage = batchInboxState.selectedMessageId;
   try {
     const keyword = batchInboxSearchInput.value.trim();
-    const data = await requestBatchTokens('/api/query/batch-inbox', activeBatchInboxTokens, { keyword, limitPerMailbox: 20 });
+    const data = await requestBatchTokens('/api/query/batch-inbox', tokens, { keyword, limitPerMailbox: 20 });
+    if (tokens !== activeBatchInboxTokens || keyword !== batchInboxSearchInput.value.trim()) return;
     if (data.failed === data.results.length && (!batchInboxState.initialized || batchInboxImportDialog.open)) {
       throw new Error('批量查询暂时失败，请稍后重试。');
     }
@@ -986,6 +1013,10 @@ async function loadBatchInbox({ preserveSelection = true, errorBox = batchInboxE
   } finally {
     batchInboxInFlight = false;
     refreshBatchInboxButton.disabled = false;
+    if (tokens !== activeBatchInboxTokens || (batchInboxState.keyword !== batchInboxSearchInput.value.trim() && !errorBox.textContent)) {
+      clearTimeout(batchInboxSearchTimer);
+      batchInboxSearchTimer = setTimeout(() => loadBatchInbox(), 100);
+    }
   }
 }
 
@@ -1276,13 +1307,17 @@ mailBatchForm.addEventListener('submit', async (event) => {
   mailBatchResultBox.replaceChildren();
   activeMailBatchTokens = tokens;
   activeBatchKeyword = document.querySelector('#mail-batch-keyword').value.trim();
+  mailBatchRefreshInFlight = true;
+  syncCodeWatch();
   try {
-    renderMailBatch(await requestBatchTokens('/api/query/batch', tokens, { keyword: activeBatchKeyword }));
-    scheduleBatchRefresh();
+    const data = await requestBatchTokens('/api/query/batch', tokens, { keyword: activeBatchKeyword });
+    if (tokens === activeMailBatchTokens) renderMailBatch(data);
   } catch (error) {
     activeMailBatchTokens = [];
     mailBatchErrorBox.textContent = error.message;
   } finally {
+    mailBatchRefreshInFlight = false;
+    scheduleBatchRefresh();
     button.disabled = false;
   }
 });
