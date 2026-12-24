@@ -809,13 +809,20 @@ app.get('/api/admin/lists/:resource', ...adminApi(async (req, res) => {
     const accountId = Number.parseInt(req.query.accountId, 10) || null;
     const enabled = req.query.status === 'enabled' ? true : req.query.status === 'disabled' ? false : null;
     params = [keyword, accountId, enabled];
-    const where = `WHERE ($1 = '' OR a.address ILIKE '%' || $1 || '%' OR a.label ILIKE '%' || $1 || '%')
+    const filter = new Map([
+      ['expired', 'AND a.token_expires_at <= NOW()'],
+      ['expiring', "AND a.token_expires_at > NOW() AND a.token_expires_at <= NOW() + interval '72 hours'"],
+      ['distributed', 'AND a.distributed_at IS NOT NULL'],
+      ['undistributed', 'AND a.distributed_at IS NULL']
+    ]).get(req.query.status) || '';
+    const where = `WHERE ($1 = '' OR a.address ILIKE '%' || $1 || '%' OR a.label ILIKE '%' || $1 || '%'
+        OR a.distribution_note ILIKE '%' || $1 || '%')
       AND ($2::bigint IS NULL OR a.mail_account_id = $2)
       AND ($3::boolean IS NULL OR a.enabled = $3)
-      ${req.query.status === 'expired' ? 'AND a.token_expires_at <= NOW()' : ''}`;
+      ${filter}`;
     countSql = `SELECT COUNT(*)::int AS total FROM aliases a ${where}`;
     rowsSql = `SELECT a.id, a.mail_account_id, m.email AS mail_account_email, a.address, a.label, a.enabled,
-      a.token_hint, a.token_expires_at, a.created_at,
+      a.token_hint, a.token_expires_at, a.created_at, a.key_version, a.exported_at, a.distributed_at, a.distribution_note,
       (SELECT count(*)::int FROM mail_messages WHERE alias_id = a.id AND mail_expires_at > NOW()) AS message_count, (a.token_encrypted IS NOT NULL) AS token_recoverable,
       (SELECT received_at FROM mail_messages v WHERE v.alias_id = a.id AND v.mail_expires_at > NOW() ORDER BY received_at DESC LIMIT 1) AS last_received_at
       FROM aliases a JOIN mail_accounts m ON m.id = a.mail_account_id ${where}
@@ -1213,7 +1220,7 @@ app.patch('/api/admin/aliases/:id', ...adminApi(async (req, res) => {
       const token = 'cv_' + randomToken(24);
       await db.query(
         `UPDATE aliases SET mail_account_id = $1, address = $2, token_digest = $3, token_encrypted = $4,
-         token_hint = $5, key_version = key_version + 1, exported_at = NULL, bound_since = NOW()
+         token_hint = $5, key_version = key_version + 1, exported_at = NULL, distributed_at = NULL, distribution_note = '', bound_since = NOW()
          WHERE id = $6`, [accountId, address, digest(token), encrypt(token), token.slice(-6), old.id]);
     }
     const updated = await db.query(
@@ -1230,14 +1237,85 @@ app.patch('/api/admin/aliases/:id', ...adminApi(async (req, res) => {
 
 app.get('/api/admin/aliases/export', ...adminApi(async (req, res) => {
   const mode = String(req.query.mode || 'new').trim().toLowerCase();
-  if (!['new', 'all'].includes(mode)) return res.status(400).json({ error: '导出方式无效' });
+  if (!['new', 'all', 'undistributed'].includes(mode)) return res.status(400).json({ error: '导出方式无效' });
+  return prepareAliasFile(req, res, mode);
+}));
+
+// Bind selection to the version shown in the list. A stale selection must never
+// copy, export or mark a replacement key after a reset or rebind.
+function aliasSelection(body) {
+  const items = body?.items;
+  if (!Array.isArray(items) || !items.length || items.length > 500 ||
+      !items.every(x => Number.isSafeInteger(x?.id) && x.id > 0 &&
+        Number.isInteger(x.version) && x.version > 0 && x.version <= 2147483647)) return null;
+  const ids = items.map(x => x.id);
+  if (new Set(ids).size !== ids.length) return null;
+  return {ids, versions: items.map(x => x.version)};
+}
+
+app.post('/api/admin/aliases/export/selected', ...adminApi(async (req, res) => {
+  const selection = aliasSelection(req.body);
+  if (!selection) return res.status(400).json({error:'请选择 1 至 500 个不同的子邮箱'});
+  return prepareAliasFile(req, res, 'selected', selection);
+}));
+
+app.post('/api/admin/aliases/copy', ...adminApi(async (req, res) => {
+  const selection = aliasSelection(req.body);
+  if (!selection) return res.status(400).json({error:'请选择 1 至 500 个不同的子邮箱'});
+  const ip = extractClientIp(req);
+  if (!rateLimit(`alias-copy:${req.admin.id}:${ip}`, 60, 60000).allowed) {
+    return res.status(429).json({error:'复制过于频繁，请稍后重试'});
+  }
+  return prepareAliasFile(req, res, 'copy', selection);
+}));
+
+app.post('/api/admin/aliases/distribution', ...adminApi(async (req, res) => {
+  const selection = aliasSelection(req.body);
+  const {distributed, note} = req.body || {};
+  if (!selection || typeof distributed !== 'boolean' ||
+      (note !== undefined && (typeof note !== 'string' || note.length > 160))) {
+    return res.status(400).json({error:'请选择 1 至 500 个不同的子邮箱，分发备注最多 160 个字符'});
+  }
+  const count = await transaction(async db => {
+    const {rows} = await db.query(
+      `SELECT a.id FROM aliases a JOIN unnest($1::bigint[], $2::int[]) AS s(id,version)
+       ON a.id=s.id AND a.key_version=s.version ORDER BY a.id FOR UPDATE OF a`,
+      [selection.ids,selection.versions]);
+    if (rows.length !== selection.ids.length) return null;
+    await db.query(
+      `UPDATE aliases SET distributed_at=CASE WHEN $2 THEN COALESCE(distributed_at,NOW()) ELSE NULL END,
+        distribution_note=CASE WHEN $2 THEN COALESCE($3,distribution_note) ELSE '' END,
+        updated_at=NOW() WHERE id=ANY($1::bigint[])`,
+      [selection.ids, distributed, note?.trim() ?? null]);
+    await audit({actor:'user:'+req.admin.id, action:distributed?'aliases_distributed':'aliases_undistributed',
+      target:selection.ids.join(','),detail:'共 '+rows.length+' 个子邮箱',ip:extractClientIp(req)}, db);
+    return rows.length;
+  });
+  if (count === null) return res.status(409).json({error:'所选邮箱或密钥已变化，请刷新后重新选择'});
+  res.json({count});
+}));
+
+async function prepareAliasFile(req, res, mode, selection) {
   const result = await pool.query(
     `SELECT a.id, a.address, a.token_encrypted, a.key_version, a.enabled, a.token_expires_at
      FROM aliases a JOIN mail_accounts m ON m.id = a.mail_account_id
-     WHERE ($1 = 'all' OR a.exported_at IS NULL)
-     ORDER BY m.email, a.address`
-    , [mode]
+     LEFT JOIN unnest($2::bigint[], $3::int[]) WITH ORDINALITY AS s(id,version,position)
+       ON a.id=s.id AND a.key_version=s.version
+     WHERE $1 = 'all' OR ($1 = 'new' AND a.exported_at IS NULL)
+        OR ($1 = 'undistributed' AND a.distributed_at IS NULL)
+        OR ($1 IN ('selected','copy') AND s.id IS NOT NULL)
+     ORDER BY s.position, m.email, a.address`,
+    [mode, selection?.ids || [], selection?.versions || []]
   );
+  if (selection && result.rows.length !== selection.ids.length) {
+    return res.status(409).json({error:'所选邮箱或密钥已变化，请刷新后重新选择'});
+  }
+  const now = new Date();
+  const disabled = result.rows.filter(row => !row.enabled).length;
+  const expired = result.rows.filter(row => row.token_expires_at && row.token_expires_at <= now).length;
+  if (mode === 'copy' && (disabled || expired)) {
+    return res.status(409).json({error:'存在已停用或已过期的密钥，请先启用或续期，或仅复制邮箱地址'});
+  }
   const aliases = [];
   let skipped = 0;
   for (const row of result.rows) {
@@ -1252,7 +1330,7 @@ app.get('/api/admin/aliases/export', ...adminApi(async (req, res) => {
     }
   }
   let exportToken = '';
-  if (mode === 'new' && aliases.length) {
+  if (mode !== 'copy' && aliases.length) {
     exportToken = randomToken(24);
     await pool.query(
       `INSERT INTO alias_export_batches(id_hash, admin_id, alias_ids, key_versions, expires_at)
@@ -1260,11 +1338,17 @@ app.get('/api/admin/aliases/export', ...adminApi(async (req, res) => {
       [digest(exportToken), req.admin.id, aliases.map((row) => row.id), aliases.map((row) => row.version)]
     );
   }
-  await audit({ actor: `user:${req.admin.id}`, action: 'aliases_export_prepared', detail: `mode=${mode};exported=${aliases.length};skipped=${skipped}`, ip: extractClientIp(req) });
-  res.json({ aliases: aliases.map(({ address, token }) => ({ address, token })), skipped, mode, exportToken,
-    disabled: result.rows.filter(row => !row.enabled).length,
-    expired: result.rows.filter(row => row.token_expires_at && row.token_expires_at <= new Date()).length });
-}));
+  await audit({
+    actor: `user:${req.admin.id}`,
+    action: mode === 'copy' ? 'aliases_copy_requested' : 'aliases_export_prepared',
+    detail: mode === 'copy'
+      ? `请求复制 ${selection.ids.length} 条${skipped ? '，存在不可恢复的密钥，未复制' : ''}`
+      : `mode=${mode};exported=${aliases.length};skipped=${skipped}`,
+    ip: extractClientIp(req)
+  });
+  if (mode === 'copy' && skipped) return res.status(409).json({error:'所选邮箱中有无法恢复的旧密钥，请取消勾选或重置密钥'});
+  res.json({ aliases: aliases.map(({ address, token }) => ({ address, token })), skipped, mode, exportToken, disabled, expired });
+}
 
 app.post('/api/admin/aliases/export/confirm', ...adminApi(async (req, res) => {
   const exportToken = String(req.body.exportToken || '').trim();
@@ -1338,7 +1422,7 @@ app.post('/api/admin/aliases/:id/regenerate', ...adminApi(async (req, res) => {
   const token = `cv_${randomToken(24)}`;
   const result = await pool.query(
     `UPDATE aliases SET token_digest = $1, token_encrypted = $2, token_hint = $3,
-     key_version = key_version + 1, exported_at = NULL, updated_at = NOW()
+     key_version = key_version + 1, exported_at = NULL, distributed_at = NULL, distribution_note = '', updated_at = NOW()
      WHERE id = $4 AND (token_expires_at IS NULL OR token_expires_at > NOW()) RETURNING address`,
     [digest(token), encrypt(token), token.slice(-6), req.params.id]
   );

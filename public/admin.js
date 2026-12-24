@@ -179,12 +179,14 @@ async function loadAdminList(key, options = {}) {
   const pagination = adminPagination[key];
   const tableTarget = document.querySelector(`#${adminListTargets[key]}`);
   if (!pagination || !tableTarget) return;
+  const requestId = pagination.requestId = (pagination.requestId || 0) + 1;
   if (!options.silent) {
     tableTarget.classList.add('is-loading');
     tableTarget.setAttribute('aria-busy', 'true');
   }
   try {
     const data = await api(`/api/admin/lists/${pagination.resource}?${adminListParams(key)}`);
+    if (requestId !== pagination.requestId) return;
     pagination.rows = data.rows;
     Object.assign(pagination, data.pagination);
     if (state.data) {
@@ -194,8 +196,10 @@ async function loadAdminList(key, options = {}) {
     }
     if (!options.deferRender) render();
   } finally {
-    tableTarget.classList.remove('is-loading');
-    tableTarget.removeAttribute('aria-busy');
+    if (requestId === pagination.requestId) {
+      tableTarget.classList.remove('is-loading');
+      tableTarget.removeAttribute('aria-busy');
+    }
   }
 }
 
@@ -241,6 +245,9 @@ const auditActionLabels = Object.freeze({
   admin_message_opened: '已查看聚合邮件正文',
   alias_created: '已创建邮箱',
   alias_edited: '已编辑邮箱',
+  aliases_copy_requested: '已请求复制子邮箱',
+  aliases_distributed: '标记已分发',
+  aliases_undistributed: '取消分发',
   aliases_export_prepared: '已准备邮箱密钥导出',
   aliases_exported: '已导出邮箱密钥',
   aliases_imported: '已批量导入邮箱',
@@ -298,6 +305,11 @@ function auditDetailLabel(detail) {
   if (directLabels[value]) return directLabels[value];
   const requestedMatch = value.match(/^requested=(\d+);invalid=(\d+)$/);
   if (requestedMatch) return `请求 ${requestedMatch[1]} 条，无效 ${requestedMatch[2]} 条`;
+  const prepared = value.match(/^mode=(new|selected|undistributed|all);exported=(\d+);skipped=(\d+)$/);
+  if (prepared) {
+    const scope = {new:'新增', selected:'选中', undistributed:'未分发', all:'全部'}[prepared[1]];
+    return `已准备导出${scope}邮箱 ${prepared[2]} 条，跳过 ${prepared[3]} 条`;
+  }
   const exportedMatch = value.match(/^exported=(\d+);skipped=(\d+)$/);
   if (exportedMatch) return `导出 ${exportedMatch[1]} 条，跳过 ${exportedMatch[2]} 条`;
   const createdMatch = value.match(/^created=(\d+);skipped=(\d+)$/);
@@ -561,7 +573,31 @@ function render() {
   renderServerTable({ key: 'overviewAudit', tableId: 'audit-table', paginationId: 'overview-audit-pagination', headers: ['操作者', '操作', '对象/详情', '时间'], rowRenderer: (row) => `<tr><td>${escapeHtml(auditActorLabel(row.actor))}</td><td>${escapeHtml(auditActionLabel(row.action))}</td><td>${escapeHtml(auditRecordDetail(row))}</td><td>${formatDate(row.created_at)}</td></tr>` });
   renderServerTable({ key: 'securityAudit', tableId: 'security-audit-table', paginationId: 'security-audit-pagination', headers: ['操作者', '操作', '对象/详情', '时间'], rowRenderer: (row) => `<tr><td>${escapeHtml(auditActorLabel(row.actor))}</td><td>${escapeHtml(auditActionLabel(row.action))}</td><td>${escapeHtml(auditRecordDetail(row))}</td><td>${formatDate(row.created_at)}</td></tr>` });
   renderServerTable({ key: 'accounts', tableId: 'accounts-table', paginationId: 'accounts-pagination', headers: ['母邮箱地址', '服务商', '连接服务器', '状态', '最后同步', '操作'], rowRenderer: (row) => `<tr><td><div class="table-primary"><span class="provider-mark tone-${inferMailProvider(row)}"><i data-lucide="mail"></i></span><div><strong>${escapeHtml(row.email)}</strong>${row.last_error ? `<small class="danger-text">${escapeHtml(mailErrorLabel(row.last_error))}</small>` : '<small>'+escapeHtml(row.account_label || (row.provider==='api' ? 'API 专用账户' : row.oauth ? 'Microsoft OAuth' : 'IMAP 接收账户'))+'</small>'}</div></div></td><td>${escapeHtml(mailProviderDetails[inferMailProvider(row)].label)}</td><td><span class="mono-value">${row.provider==='api' ? '第三方 API' : escapeHtml(row.host)+':'+row.port}</span></td><td>${row.pending_auth ? '<span class="badge">待授权</span>' : badge(row.status, row.enabled)}</td><td>${formatDate(row.last_synced_at)}${row.last_checked_at ? '<br><small>检查于 '+formatDate(row.last_checked_at)+'</small>' : ''}${row.next_retry_at ? '<br><small>重试于 ' + formatDate(row.next_retry_at) + '</small>' : row.sync_requested_at ? '<br><small class="muted">已加入优先同步队列</small>' : ''}</td><td><div class="actions">${row.provider==='api' ? '<button class="btn btn-secondary" data-source-list>管理来源</button>' : `<button class="btn btn-secondary btn-icon" title="编辑母邮箱" aria-label="编辑母邮箱" data-account-edit="${row.id}"><i data-lucide="pencil" class="icon"></i></button>${row.pending_auth || row.oauth ? '' : `<button class="btn btn-secondary" data-account-secrets="${row.id}"><i data-lucide="eye" class="icon"></i><span>查看凭据</span></button>`}<button class="btn btn-secondary btn-icon" title="请求同步" aria-label="请求同步" data-account-sync="${row.id}" ${row.enabled ? '' : 'disabled'}><i data-lucide="refresh-cw" class="icon"></i></button><button class="btn btn-secondary" data-backfill="${row.id}" ${row.enabled ? '' : 'disabled'}>补收</button>`}<button class="btn btn-secondary" data-account-toggle="${row.id}" ${row.pending_auth ? 'disabled' : ''}>${row.enabled ? '暂停' : '启用'}</button><button class="btn btn-secondary" data-more="accounts" data-row="${row.id}">更多</button></div></td></tr>` });
-  renderServerTable({ key: 'aliases', tableId: 'aliases-table', paginationId: 'aliases-pagination', headers: ['子邮箱地址', '备注', '查询密钥', '状态', '最近收信', '操作'], rowRenderer: (row) => `<tr><td><div class="table-primary"><span class="alias-mark" aria-hidden="true">📬</span><div><strong>${escapeHtml(row.address)}</strong><small>${escapeHtml(row.mail_account_email || '未关联母邮箱')}</small></div></div></td><td>${escapeHtml(row.label || '-')}</td><td><span class="mono-value">末六位 ${escapeHtml(row.token_hint || '-')}</span>${row.token_recoverable ? '' : '<br><small class="muted">旧密钥不可恢复</small>'}</td><td>${row.token_expires_at && new Date(row.token_expires_at) <= new Date() ? '<span class="badge off">已过期</span>' : row.enabled ? '<span class="badge">已启用</span>' : '<span class="badge off">已停用</span>'}</td><td>${formatDate(row.last_received_at)}</td><td><div class="actions"><button class="btn btn-secondary btn-icon" data-alias-edit="${row.id}" title="编辑子邮箱" aria-label="编辑子邮箱"><i data-lucide="pencil" class="icon"></i></button><button class="btn btn-secondary" data-alias-secrets="${row.id}"><i data-lucide="eye" class="icon"></i><span>查看密钥</span></button><button class="btn btn-secondary" data-alias-toggle="${row.id}">${row.enabled ? '停用' : '启用'}</button><button class="btn btn-secondary" data-more="aliases" data-row="${row.id}">更多</button></div></td></tr>` });
+  renderServerTable({
+    key: 'aliases', tableId: 'aliases-table', paginationId: 'aliases-pagination',
+    headers: ['子邮箱地址', '备注', '查询密钥', '状态', '分发记录', '最近收信', '操作'],
+    rowRenderer: row => `<tr>
+      <td><div class="table-primary"><span class="alias-mark" aria-hidden="true">📬</span>
+        <div><strong title="${escapeHtml(row.address)}">${escapeHtml(row.address)}</strong><small>${escapeHtml(row.mail_account_email || '未关联母邮箱')}</small></div></div></td>
+      <td><span class="alias-note" title="${escapeHtml(row.label)}">${escapeHtml(row.label || '—')}</span></td>
+      <td><div class="alias-meta"><span class="mono-value">末六位 ${escapeHtml(row.token_hint || '-')}</span>
+        <small title="${row.exported_at ? formatDate(row.exported_at) : ''}">${row.exported_at ? '已导出' : '未导出'}</small>
+        ${row.token_recoverable ? '' : '<small class="danger-text">旧密钥不可恢复</small>'}</div></td>
+      <td>${aliasStatus(row)}</td>
+      <td>${aliasDistribution(row)}</td>
+      <td>${formatDate(row.last_received_at)}</td>
+      <td><div class="actions">
+        <button class="btn btn-secondary btn-icon" data-alias-edit="${row.id}" title="编辑子邮箱" aria-label="编辑子邮箱"><i data-lucide="pencil" class="icon"></i></button>
+        <div class="alias-copy-group">
+          <button class="btn btn-secondary" data-copy-alias="${row.id}" title="复制邮箱和密钥"><i data-lucide="copy" class="icon"></i>复制</button>
+          <button class="btn btn-secondary" data-copy-options="${row.id}" aria-label="选择复制格式" aria-expanded="false" aria-controls="alias-copy-options"><i data-lucide="chevron-down" class="icon"></i></button>
+        </div>
+        <button class="btn btn-secondary" data-alias-secrets="${row.id}"><i data-lucide="eye" class="icon"></i><span>查看密钥</span></button>
+        <button class="btn btn-secondary" data-alias-toggle="${row.id}">${row.enabled ? '停用' : '启用'}</button>
+        <button class="btn btn-secondary" data-more="aliases" data-row="${row.id}">更多</button>
+      </div></td>
+    </tr>`
+  });
   renderServerTable({ key: 'totp', tableId: 'totp-entries-table', paginationId: 'totp-pagination', headers: ['平台', '账号', '密钥提示', '来源', '最近使用', '操作'], rowRenderer: (row) => `<tr><td><div class="admin-totp-platform">${renderTotpAvatar(row.issuer)}<strong>${escapeHtml(row.issuer || '未命名平台')}</strong></div></td><td>${escapeHtml(row.account_name || '-')}</td><td>末四位 ${escapeHtml(row.secret_hint || '-')}</td><td>${row.legacy_alias_address ? `由旧配置迁移<br><small class="muted">${escapeHtml(row.legacy_alias_address)}</small>` : '前端直接添加'}</td><td>${formatDate(row.last_used_at || row.created_at)}</td><td><div class="actions"><button class="btn btn-secondary btn-icon" data-totp-edit="${row.id}" title="编辑 2FA 备注" aria-label="编辑 2FA 备注"><i data-lucide="pencil" class="icon"></i></button><button class="btn btn-secondary" data-totp-secrets="${row.id}"><i data-lucide="eye" class="icon"></i><span>查看密钥与验证码</span></button><button class="btn btn-danger btn-icon" title="删除 2FA" aria-label="删除 2FA" data-totp-delete="${row.id}"><i data-lucide="trash-2" class="icon"></i></button></div></td></tr>` });
   document.querySelector('#sessions-table').innerHTML = table(['设备', '登录时间', '过期时间', '状态', '操作'], data.sessions.map((row) => `<tr><td><strong>${escapeHtml(sessionDevice(row.user_agent))}</strong></td><td>${formatDate(row.created_at)}</td><td>${formatDate(row.expires_at)}</td><td>${row.current ? '<span class="badge">当前会话</span>' : '<span class="badge off">其他会话</span>'}</td><td>${row.current ? '<span class="muted">正在使用</span>' : `<button class="btn btn-danger" data-session-revoke="${row.session_id}">退出此设备</button>`}</td></tr>`));
 
@@ -862,6 +898,7 @@ function bindRowActions() {
       if (!confirm(`确认删除 ${name}？${alias ? '旧密钥失效，历史邮件将解除绑定。' : '所有关联子邮箱和邮件将被删除。'}`)) return;
       try {
         await api(base, {method:'DELETE'});
+        if (alias) selectedAliases.delete(String(id));
         closeModal();
         await loadState();
       } catch (error) { toastMessage(error.message); }
@@ -1007,7 +1044,7 @@ function downloadText(filename, value) {
   link.href = URL.createObjectURL(blob);
   link.download = filename;
   link.click();
-  URL.revokeObjectURL(link.href);
+  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
 }
 
 function showImportedAliases(data) {
@@ -1018,6 +1055,7 @@ function showImportedAliases(data) {
     downloadText(`icloud-hq-aliases-${new Date().toISOString().slice(0, 10)}.txt`, formatAliasSecrets(data.created));
     try {
       await api('/api/admin/aliases/export/confirm', { method: 'POST', body: JSON.stringify({ aliasIds: data.created.map((row) => row.id) }) });
+      loadAdminList('aliases').catch(error => toastMessage(error.message));
       toastMessage(`已下载并标记 ${data.created.length} 个子邮箱`);
     } catch (error) {
       toastMessage(`文件已下载，但导出状态确认失败：${error.message}`);
@@ -1060,6 +1098,7 @@ function activateAdminSection(name, options = {}) {
   const button = document.querySelector(`.nav button[data-section="${name}"]`);
   const section = document.querySelector(`#${name}`);
   if (!button || !section) return;
+  if (state.activeSection === 'aliases' && name !== 'aliases') clearAliasSelection();
   state.activeSection = name;
   document.querySelectorAll('.nav button[data-section]').forEach((item) => item.classList.toggle('active', item === button));
   document.querySelectorAll('.section').forEach((item) => item.classList.toggle('active', item === section));
@@ -1086,6 +1125,7 @@ function focusOverviewPanel(selector) {
 
 function runOverviewAction(action) {
   if (action === 'enabled-aliases') {
+    clearAliasSelection();
     document.querySelector('#alias-search').value = '';
     document.querySelector('#alias-account-filter').value = '';
     document.querySelector('#alias-status-filter').value = 'enabled';
@@ -1141,7 +1181,10 @@ async function renderGlobalSearch(query) {
       activateAdminSection('messages');
     } else {
       if (button.dataset.searchSection === 'mailboxes') adminPagination.accounts.page = 1;
-      if (button.dataset.searchSection === 'aliases') adminPagination.aliases.page = 1;
+      if (button.dataset.searchSection === 'aliases') {
+        clearAliasSelection();
+        adminPagination.aliases.page = 1;
+      }
       if (button.dataset.searchSection === 'totp-entries') adminPagination.totp.page = 1;
       const listKey = { mailboxes: 'accounts', aliases: 'aliases', 'totp-entries': 'totp' }[button.dataset.searchSection];
       if (listKey) loadAdminList(listKey).catch((error) => toastMessage(error.message));
@@ -1191,6 +1234,7 @@ document.querySelector('#inbox-message-list').addEventListener('click', event =>
   element?.addEventListener(eventName, () => {
     clearTimeout(state.listSearchTimer);
     const listKey = id.startsWith('account-') ? 'accounts' : id === 'totp-search' ? 'totp' : 'aliases';
+    if (listKey === 'aliases') clearAliasSelection();
     adminPagination[listKey].page = 1;
     const run = () => loadAdminList(listKey).catch((error) => toastMessage(error.message));
     if (eventName === 'input') state.listSearchTimer = setTimeout(run, 250); else run();
@@ -1222,28 +1266,34 @@ async function exportAliases(mode, button) {
   button.closest('details').open = false;
   button.disabled = true;
   try {
-    const data = await api(`/api/admin/aliases/export?mode=${mode}`);
+    const data = mode === 'selected'
+      ? await api('/api/admin/aliases/export/selected', {method:'POST',body:JSON.stringify({items:aliasItems(aliasRows('selected'))})})
+      : await api(`/api/admin/aliases/export?mode=${mode}`);
     if (!data.aliases.length) {
-      return toastMessage(data.skipped ? '没有可导出的密钥，请先重置旧密钥' : mode === 'new' ? '没有尚未导出的新增邮箱' : '没有可导出的邮箱密钥');
+      return toastMessage(data.skipped ? '没有可导出的密钥，请先重置旧密钥' : mode === 'new' ? '没有尚未导出的新增邮箱' : mode === 'undistributed' ? '没有未分发的邮箱' : '没有可导出的邮箱密钥');
     }
     if ((data.disabled || data.expired || data.skipped) &&
         !confirm(`此次导出范围内有 ${data.disabled} 个停用项、${data.expired} 个过期项，另有 ${data.skipped} 个密钥无法恢复将跳过。继续下载吗？`)) return;
-    const suffix = mode === 'new' ? 'new' : 'all';
-    downloadText(`icloud-hq-aliases-${suffix}-${new Date().toISOString().slice(0, 10)}.txt`, formatAliasSecrets(data.aliases));
-    if (mode === 'new') {
+    downloadText(`icloud-hq-aliases-${mode}-${new Date().toISOString().slice(0, 10)}.txt`, formatAliasSecrets(data.aliases));
+    try {
       await api('/api/admin/aliases/export/confirm', { method: 'POST', body: JSON.stringify({ exportToken: data.exportToken }) });
+    } catch (error) {
+      return toastMessage('已请求下载，但导出状态确认失败：' + error.message);
     }
+    loadAdminList('aliases').catch(error => toastMessage(error.message));
     toastMessage(data.skipped
       ? `已导出 ${data.aliases.length} 条，跳过 ${data.skipped} 条不可恢复的旧密钥`
       : `已导出 ${data.aliases.length} 条邮箱密钥`);
   } catch (error) {
     toastMessage(error.message);
   } finally {
-    button.disabled = false;
+    button.disabled = mode === 'selected' && !selectedAliases.size;
   }
 }
 
 document.querySelector('#export-new-aliases').addEventListener('click', (event) => exportAliases('new', event.currentTarget));
+document.querySelector('#export-selected-aliases').addEventListener('click', event => exportAliases('selected', event.currentTarget));
+document.querySelector('#export-undistributed-aliases').addEventListener('click', event => exportAliases('undistributed', event.currentTarget));
 document.querySelector('#export-all-aliases').addEventListener('click', (event) => exportAliases('all', event.currentTarget));
 
 document.querySelector('#import-aliases').addEventListener('click', () => {

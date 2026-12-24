@@ -368,7 +368,10 @@ function bindBulk(table, key, rows) {
   const container = table.closest('.management-card');
   const controls = container.querySelector('.bulk-controls');
   controls.hidden = true;
-  if (!rows.length) return;
+  if (!rows.length) {
+    if (key === 'aliases') bindAliasSelection(table,rows);
+    return;
+  }
   const header = table.querySelector('th');
   header.insertAdjacentHTML('afterbegin', '<input type="checkbox" aria-label="选择本页全部"> ');
   const all = header.querySelector('input');
@@ -379,17 +382,20 @@ function bindBulk(table, key, rows) {
     box.type = 'checkbox';
     box.value = rows[i].id;
     box.setAttribute('aria-label', '选择 ' + address);
-    const copy = document.createElement('button');
-    copy.className = 'address-copy';
-    copy.textContent = '复制';
-    copy.onclick = () => navigator.clipboard.writeText(address).then(() => toastMessage('已复制邮箱地址'));
-    const name = cell.querySelector('strong');
-    if (name) name.after(copy);
-    cell.prepend(box);
+    if (key === 'accounts') {
+      const copy = document.createElement('button');
+      copy.className = 'address-copy';
+      copy.textContent = '复制';
+      copy.onclick = () => navigator.clipboard.writeText(address).then(() => toastMessage('已复制邮箱地址'));
+      cell.querySelector('strong')?.after(copy);
+    }
+    cell.querySelector('.table-primary').prepend(box);
     return box;
   });
-  const selection = () => boxes.filter(box => box.checked).map(box => Number(box.value));
-  table.onchange = event => {
+  const selection = () => key === 'aliases' ? [...selectedAliases.keys()].map(Number)
+    : boxes.filter(box => box.checked).map(box => Number(box.value));
+  if (key === 'aliases') bindAliasSelection(table,rows);
+  else table.onchange = event => {
     if (event.target === all) boxes.forEach(box => { box.checked = all.checked; });
     const count = selection().length;
     controls.hidden = !count;
@@ -400,11 +406,14 @@ function bindBulk(table, key, rows) {
   controls.onclick = async event => {
     const button = event.target.closest('button');
     if (!button) return;
+    if (button.hasAttribute('data-clear-selection')) return clearAliasSelection();
+    if (button.dataset.distribute) return editDistribution(aliasRows('selected'),button.dataset.distribute === 'no');
     const ids = selection();
     const enabled = button.dataset.enabled === 'true';
-    if (!confirm(`确认${enabled ? '启用' : '停用'}本页选中的 ${ids.length} 个${key === 'aliases' ? '子邮箱' : '母邮箱'}？`)) return;
+    if (!confirm(`确认${enabled ? '启用' : '停用'}选中的 ${ids.length} 个${key === 'aliases' ? '子邮箱' : '母邮箱'}？`)) return;
     try {
       const result = await api('/api/admin/bulk/' + key, { method:'POST',body:JSON.stringify({ids,enabled}) });
+      if (key === 'aliases') clearAliasSelection();
       await loadState();
       toastMessage(`已更新 ${result.count} 项` + (result.missing.length ? `，未找到编号 ${result.missing.join('、')}` : ''));
     } catch (error) { toastMessage(error.message); }
@@ -464,7 +473,7 @@ async function inspectHistory(before = '') {
 }
 
 async function openAliasBatch() {
-  const initial=Array.from(document.querySelectorAll('#aliases-table tbody input[type=checkbox]:checked'),b=>b.value);
+  const initial=[...selectedAliases.keys()];
   const data=await api('/api/admin/integrations/query');
   const aliases=await loadGrantDirectory(data);
   openModal('批量管理子邮箱',`<form class="key-editor">
@@ -497,6 +506,7 @@ async function openAliasBatch() {
     try {
       const result=await api('/api/admin/bulk/aliases',{method:'POST',body:JSON.stringify({ids:[...selected].map(Number),...change})});
       if(form.isConnected) closeModal();
+      clearAliasSelection();
       toastMessage(`已更新 ${result.count} 个子邮箱`+(result.missing.length?`，${result.missing.length} 个已不存在`:''));
       await loadState();
     } catch(e) { error.textContent=e.message; submit.disabled=false; }

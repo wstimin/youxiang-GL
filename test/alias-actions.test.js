@@ -1,0 +1,145 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const {randomBytes} = require('node:crypto');
+const {once} = require('node:events');
+const {PGlite} = require('@electric-sql/pglite');
+
+test('copy and TXT share the same pair format and keep keys outside the query URL', () => {
+  const read = name => require('node:fs').readFileSync('public/'+name+'.js','utf8');
+  const admin = read('admin');
+  const actions = read('alias-actions');
+  const format = require('node:vm').runInNewContext(
+    admin.slice(admin.indexOf('function formatAliasSecrets('), admin.indexOf('function downloadText(')) +
+    actions.slice(actions.indexOf('function formatAliasCopy('), actions.indexOf('async function copyAliases(')) +
+    '\nformatAliasCopy'
+  );
+  const rows = [{address:'one@example.test',token:'first'},{address:'two@example.test',token:'second'}];
+  const pairs = 'one@example.test--first\ntwo@example.test--second';
+  assert.equal(format(rows,'pair'),pairs);
+  assert.equal(format(rows,'address'),'one@example.test\ntwo@example.test');
+  assert.equal(format(rows,'token'),'first\nsecond');
+  assert.equal(format(rows,'url','https://example.test'),'https://example.test/\n'+pairs);
+});
+
+async function fixture(t) {
+  for (const key of ['MASTER_KEY_HEX','TOKEN_PEPPER_HEX']) process.env[key] = randomBytes(32).toString('hex');
+  const {pool, digest, initDatabase} = require('../src/lib');
+  const {createAlias} = require('../src/mailboxes');
+  const db = new PGlite();
+  t.after(() => db.close());
+  const query = pool.query = async (sql, params) => {
+    if (!params && sql.includes(';')) return db.exec(sql);
+    const result = await db.query(sql, params);
+    return {rows:result.rows, rowCount:result.rows.length || result.affectedRows};
+  };
+  pool.connect = async () => ({query,release() {}});
+  const rows = async (sql, params) => (await query(sql, params)).rows;
+  await initDatabase();
+  await query("INSERT INTO users(email,password_hash) VALUES ('admin@example.test','fixture')");
+  await query("INSERT INTO sessions(id_hash,user_id,csrf_token,expires_at) VALUES ($1,1,'csrf',now()+interval '1 hour')",[digest('session')]);
+  const server = require('../src/server').listen(0,'127.0.0.1');
+  await once(server,'listening');
+  t.after(() => server.close());
+  const base = 'http://127.0.0.1:'+server.address().port;
+  await query("INSERT INTO mail_accounts(email,app_password_encrypted) VALUES('owner@example.test','fixture')");
+  const seed = n => createAlias(pool,1,'alias'+n+'@example.test','组 '+n);
+  return {seed,base,rows,query,initDatabase};
+}
+
+test('admin copy, export and distribution use independent state and bind to key versions', async t => {
+  const {seed,base,rows,query,initDatabase} = await fixture(t);
+  const first = await seed(1);
+  const second = await seed(2);
+  await seed(3);
+  // Simulate a database predating the manual distribution fields.
+  await query('ALTER TABLE aliases DROP COLUMN distributed_at, DROP COLUMN distribution_note');
+  await query('UPDATE aliases SET exported_at=now() WHERE id=3');
+  await initDatabase();
+
+  const request = async (path, body, status=200, headers={}, method=body?'POST':'GET') => {
+    const response = await fetch(base+'/api/admin/'+path,{
+      method,headers:{Cookie:'cv_session=session','Content-Type':'application/json','X-CSRF-Token':'csrf',...headers},
+      body:body && JSON.stringify(body)
+    });
+    const result = await response.json();
+    assert.equal(response.status,status,path+' '+(result.error || ''));
+    if (status!==200) assert.equal(result.aliases,undefined);
+    if (path==='aliases/copy' && status===200) assert.match(response.headers.get('cache-control'),/no-store/);
+    return result;
+  };
+  const list = async (filter='') => (await request('lists/aliases?'+filter)).rows;
+  const distribution = (items,distributed,note) => request('aliases/distribution',{items,distributed,note});
+  const confirm = ({exportToken}) => request('aliases/export/confirm',{exportToken});
+  const items = [{id:2,version:1},{id:1,version:1}];
+  const initial = await list('status=undistributed');
+  assert.equal(initial.length,3);
+  assert.ok(initial[0].exported_at);
+  assert.equal(initial[0].distribution_note,'');
+  assert.ok(!JSON.stringify(initial).includes(first.token));
+  await request('aliases/copy',{items},401,{Cookie:''});
+  await request('aliases/distribution',{items,distributed:true},403,{'X-CSRF-Token':''});
+  for (const invalid of [[],[items[0],items[0]],[{id:1}],Array.from({length:501},(_,i)=>({id:i+1,version:1}))]) {
+    await request('aliases/copy',{items:invalid},400);
+  }
+  await request('aliases/distribution',{items,distributed:true,note:'x'.repeat(161)},400);
+  const copy = await request('aliases/copy',{items});
+  assert.deepEqual(copy.aliases.map(a=>a.token),[second.token,first.token]);
+  assert.equal(copy.exportToken,'');
+  assert.equal((await rows('SELECT * FROM alias_export_batches')).length,0);
+  assert.deepEqual(await list(),initial);
+
+  await distribution([items[0]],true,'order-22');
+  const [sent] = await list('keyword=order-22');
+  assert.ok(sent.distributed_at);
+  assert.equal(sent.exported_at,null);
+  await distribution(items,true);
+  assert.equal((await list('status=distributed')).length,2);
+  assert.equal((await list('keyword=order-22'))[0].distributed_at,sent.distributed_at);
+  await distribution([items[1]],false);
+  assert.equal((await request('aliases/export?mode=new')).aliases.length,2);
+  const undistributed = await request('aliases/export?mode=undistributed');
+  assert.deepEqual(undistributed.aliases.map(a=>a.address),['alias1@example.test','alias3@example.test']);
+  assert.equal((await confirm(undistributed)).confirmed,1);
+  assert.equal((await confirm(undistributed)).confirmed,0);
+  assert.equal((await list('status=undistributed')).length,2);
+  const selected = await request('aliases/export/selected',{items});
+  assert.deepEqual(selected.aliases,copy.aliases);
+  assert.equal((await request('aliases/export?mode=new')).aliases.length,1);
+  assert.equal((await confirm(selected)).confirmed,1);
+  assert.equal((await request('aliases/export?mode=new')).aliases.length,0);
+  assert.equal((await list('status=distributed'))[0].distribution_note,'order-22');
+  await distribution(items,false);
+  assert.ok((await list()).every(a=>!a.distributed_at && !a.distribution_note && a.exported_at));
+
+  await distribution(items,true,'private note');
+  const all = await request('aliases/export?mode=all');
+  assert.equal(all.aliases.length,3);
+  await request('aliases/1/regenerate',{});
+  for (const path of ['copy','export/selected','distribution']) {
+    await request('aliases/'+path,{items,distributed:false},409);
+  }
+  assert.equal((await list('status=distributed'))[0].distribution_note,'private note');
+  await request('aliases/2',{mailAccountId:1,address:'changed@example.test',confirmRebind:true},200,{},'PATCH');
+  assert.equal((await confirm(all)).confirmed,0);
+  const reset = (await list()).slice(1);
+  assert.ok(reset.every(a=>!a.distributed_at && !a.distribution_note && !a.exported_at && a.key_version===2));
+  const logs = JSON.stringify(await rows('SELECT * FROM audit_logs'));
+  assert.ok(!logs.includes(first.token) && !logs.includes('private note'));
+
+  await query("UPDATE aliases SET token_expires_at=now()+interval '2 days' WHERE id=1");
+  await query("UPDATE aliases SET token_expires_at=now()-interval '1 hour' WHERE id=2");
+  await query("UPDATE aliases SET enabled=false WHERE id=3");
+  for (const [status,id] of [['expiring',1],['expired',2],['disabled',3]]) {
+    assert.deepEqual((await list('status='+status)).map(a=>Number(a.id)),[id]);
+  }
+  await request('aliases/copy',{items:[{id:2,version:2}]},409);
+  await request('aliases/copy',{items:[{id:3,version:1}]},409);
+  await query('UPDATE aliases SET token_encrypted=NULL WHERE id=1');
+  await request('aliases/copy',{items:[{id:1,version:2}]},409);
+  const report = await request('aliases/export?mode=all');
+  assert.deepEqual([report.disabled,report.expired,report.skipped],[1,1,1]);
+  assert.equal((await confirm(report)).confirmed,1);
+  assert.equal((await list('status=expiring'))[0].exported_at,null);
+});

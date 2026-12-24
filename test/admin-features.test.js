@@ -70,12 +70,13 @@ test('mail, alias, and TOTP records have scoped edit routes', () => {
   assert.match(adminHtml, /class="admin-presence"/);
   assert.match(adminHtml, /id="unmatched-table"/);
   assert.match(adminHtml, /vendor\/lucide\.js\?v=20260809-7/);
-  assert.match(adminHtml, /admin\.js\?v=123-1/);
+  assert.match(adminHtml, /alias-actions\.js\?v=130-1/);
+  assert.match(adminHtml, /admin\.js\?v=130-1/);
   for (const script of ['expiry','grant-controls','key-editor','source-editor']) {
     assert.ok(adminHtml.includes('/assets/'+script+'.js?v=121-1'));
   }
-  assert.match(adminHtml, /operations\.js\?v=129-1/);
-  assert.match(adminHtml, /admin-design\.css\?v=123-1/);
+  assert.match(adminHtml, /operations\.js\?v=130-1/);
+  assert.match(adminHtml, /admin-design\.css\?v=130-1/);
   assert.match(adminHtml, /integrations\.js\?v=121-1/);
   assert.doesNotMatch(adminHtml, /styles\.css/);
   assert.match(adminHtml, />管理中心</);
@@ -242,7 +243,7 @@ test('alias secret exports track downloads by key version', () => {
   assert.match(admin, /aliasIds: data\.created\.map\(\(row\) => row\.id\)/);
   assert.match(server, /created\.push\(\{ \.\.\.entry\.alias, token: entry\.token \}\)/);
   assert.match(admin, /downloadText\(`icloud-hq-aliases-\$\{new Date\(\)\.toISOString\(\)\.slice\(0, 10\)\}\.txt`, formatAliasSecrets\(data\.created\)\)/);
-  assert.match(admin, /downloadText\(`icloud-hq-aliases-\$\{suffix\}-\$\{new Date\(\)\.toISOString\(\)\.slice\(0, 10\)\}\.txt`, formatAliasSecrets\(data\.aliases\)\)/);
+  assert.match(admin, /downloadText\(`icloud-hq-aliases-\$\{mode\}-\$\{new Date\(\)\.toISOString\(\)\.slice\(0, 10\)\}\.txt`, formatAliasSecrets\(data\.aliases\)\)/);
 });
 
 test('mail history is always available without a global verification mode switch', () => {

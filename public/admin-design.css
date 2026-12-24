@@ -434,6 +434,28 @@ tbody tr:last-child td { border-bottom: 0; }
 .badge { display: inline-block; padding: 3px 9px; border-radius: 999px; background: var(--success-soft); color: #087843; font-size: 9px; font-weight: 700; white-space: nowrap; }
 .badge.off { background: #f1f5f9; color: var(--text-secondary); }
 .badge.error { background: var(--danger-soft); color: var(--danger); }
+.badge.soon { background: #fff4da; color: #965500; }
+.alias-meta { display: grid; gap: 4px; justify-items: start; }
+.alias-meta small { color: var(--text-muted); font-size: 10px; }
+.alias-note { display: block; max-width: 120px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.delivery-status { display: inline-flex; align-items: center; gap: 3px; border: none; min-height: 25px; cursor: pointer; }
+.delivery-status:hover { box-shadow: inset 0 0 0 1px currentColor; }
+.delivery-status .icon { width: 12px; height: 12px; }
+#aliases .bulk-controls:not([hidden]) { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+.alias-copy-group { display: inline-flex; }
+.alias-copy-group .btn:first-child { flex: 1; border-radius: var(--radius) 0 0 var(--radius); }
+.alias-copy-group .btn[data-copy-options] { padding-inline: 5px; margin-left: -1px; border-radius: 0 var(--radius) var(--radius) 0; }
+.alias-copy-group .btn[aria-expanded=true] { background: var(--primary-soft); color: var(--primary-dark); }
+.alias-copy-group .copied { color: #087843; background: var(--success-soft); }
+.alias-copy-group .copied .icon { display: none; }
+.alias-copy-group .copied::before { content: '✓'; width: 16px; }
+#alias-copy-options:not([hidden]) { position: fixed; display: grid; z-index: 60; padding: 5px; width: 202px; background: white; border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--shadow); }
+#alias-copy-options button { display: flex; align-items: center; justify-content: space-between; background: transparent; border: 0; padding: 11px; border-radius: 7px; color: var(--text-secondary); font-size: 12px; cursor: pointer; }
+#alias-copy-options button:is(:hover,:focus-visible) { background: var(--primary-soft); color: var(--primary-dark); }
+@media (min-width: 701px) {
+  #aliases-table :is(th,td) { padding-inline: 9px; }
+  #aliases-table .table-primary :is(strong,small) { max-width: clamp(140px, 14vw, 270px); }
+}
 .actions { display: flex; align-items: center; gap: 6px; white-space: nowrap; }
 .actions .btn { min-height: 32px; padding-inline: 9px; font-size: 10px; }
 .actions .btn-icon { width: 32px; padding: 0; }
