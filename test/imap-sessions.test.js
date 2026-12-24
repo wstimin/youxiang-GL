@@ -57,10 +57,17 @@ async function mailbox(t) {
             break;
           }
           case 'UID':
-            if (arg === 'SEARCH') write('* SEARCH');
+            if (arg === 'SEARCH' && range === 'UID') {
+              box.uidChecks++;
+              write('* SEARCH 1 2');
+            } else if (arg === 'SEARCH') write('* SEARCH');
             else if (arg === 'FETCH') {
               const [first,last=first] = range.split(':').map(Number);
               for (let uid=first; uid<=last; uid++) {
+                if (inbox && uid === box.omitOnce) {
+                  box.omitOnce = null;
+                  continue;
+                }
                 const key = (inbox ? 'inbox' : 'archive')+uid;
                 const source = 'From: a@example.test\r\nTo: b@example.test\r\nSubject: '+key+
                   '\r\nMessage-ID: <'+key+'@example.test>\r\n\r\nHello';
@@ -122,12 +129,15 @@ test('IMAP IDLE reuses the socket, catches up after disconnect, and falls back t
   assert.equal(box.logins,1);
   const wake = sessions.wait(5000);
   box.count = 2;
+  box.uidChecks = 0;
+  box.omitOnce = 1;
   box.idling.write('* 1 EXISTS\r\n* 2 EXISTS\r\n');
   await wake;
   const ids = sessions.ready();
   assert.equal(ids.length,1);
   await sync(ids);
   await until(() => box.idles === 2);
+  assert.equal(box.uidChecks,1);
   assert.equal(await count(),2);
   box.archive++;
   await manual();

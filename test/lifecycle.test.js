@@ -115,6 +115,24 @@ test('mail lifecycle in isolated PostgreSQL', async t => {
   client.mailbox.uidNext++;
   await assert.rejects(sync(), /邮件内容未返回/);
   assert.equal(Number((await one('SELECT last_uid FROM mail_folders')).last_uid), 2);
+  await t.test('an incomplete FETCH keeps the cursor while deleted UIDs do not block it', async () => {
+    const cursor = async () => Number((await one("SELECT last_uid FROM mail_folders WHERE path='INBOX'")).last_uid);
+    const partial = {
+      ...client,
+      mailbox: {uidValidity:10,uidNext:6},
+      async *fetch() {},
+      search:async ({uid}) => { assert.equal(uid,'3:5'); return [4]; }
+    };
+    const check = () => syncFolder(partial,{id:1},{path:'INBOX'},aliases);
+    await assert.rejects(check(), /邮件内容未返回/);
+    assert.equal(await cursor(),2);
+    partial.search = async () => false;
+    await assert.rejects(check(), /无法核对/);
+    assert.equal(await cursor(),2);
+    partial.search = async () => [];
+    await check();
+    assert.equal(await cursor(),5);
+  });
   const batch = async keyword => (await call('query/batch', { tokens: [token], keyword })).results[0];
   assert.equal((await batch('Project1')).message.code, '123451');
   assert.equal((await batch('missing')).status, 'waiting');

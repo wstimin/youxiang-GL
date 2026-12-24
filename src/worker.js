@@ -193,6 +193,36 @@ function selectableFolders(list) {
     });
 }
 
+class IncompleteFetchError extends Error {}
+
+// IMAP permits gaps between UIDs. Only retry IDs still present on the server,
+// and never advance the folder cursor past a message that is still missing.
+async function fetchRange(client, range, save) {
+  const selected = Array.isArray(range) ? new Set(range.map(Number)) : null;
+  const [start,end] = selected ? [] : range.split(':').map(Number);
+  const expected = selected ? selected.size : end - start + 1;
+  const inRange = uid => selected ? selected.has(uid) : uid >= start && uid <= end;
+  const seen = new Set();
+  async function receive(uids) {
+    for await (const message of client.fetch(uids, {
+      uid: true, size: true, internalDate: true,
+      source: { start: 0, maxLength: maxMessageBytes }
+    }, { uid: true })) {
+      const uid = Number(message.uid);
+      if (!Number.isSafeInteger(uid) || !inRange(uid) || seen.has(uid) || !message.source?.length) continue;
+      await save(message);
+      seen.add(uid);
+    }
+  }
+  await receive(range);
+  if (seen.size === expected) return;
+  const live = await client.search({uid:selected ? range.join(',') : range}, {uid:true});
+  if (!Array.isArray(live)) throw new IncompleteFetchError('无法核对邮件列表，将重试');
+  const missing = live.map(Number).filter(uid => inRange(uid) && !seen.has(uid));
+  for (let i=0; i<missing.length; i+=100) await receive(missing.slice(i,i+100));
+  if (missing.some(uid => !seen.has(uid))) throw new IncompleteFetchError('邮件内容未返回，将重试');
+}
+
 async function syncFolder(client, account, listedFolder, aliases) {
   const folderResult = await pool.query(
     `INSERT INTO mail_folders(mail_account_id, path, special_use, selectable, updated_at)
@@ -226,7 +256,6 @@ async function syncFolder(client, account, listedFolder, aliases) {
     if (!Number.isSafeInteger(uidNext) || uidNext < 1) throw new Error('邮件夹未提供有效的 UID 进度');
     // A synced empty folder has last_uid=0. Its next message starts at UID 1.
     const firstUid = folder.history_synced_at ? Number(folder.last_uid) + 1 : uidNext;
-    let highestUid = Number(folder.last_uid || 0);
     const ranges = [];
     if (firstUid < uidNext) ranges.push(`${firstUid}:${uidNext - 1}`);
     if (!folder.history_synced_at || account.backfill_days) {
@@ -238,15 +267,9 @@ async function syncFolder(client, account, listedFolder, aliases) {
       for (let i = 0; i < history.length; i += 100) ranges.push(history.slice(i, i + 100));
     }
     for (const range of ranges) {
-      for await (const message of client.fetch(range, {
-        uid: true, size: true, internalDate: true,
-        source: { start: 0, maxLength: maxMessageBytes }
-      }, { uid: true })) {
-        await processMessage(account, folder, message, aliases, uidValidity);
-        highestUid = Math.max(highestUid, Number(message.uid));
-      }
+      await fetchRange(client, range, message => processMessage(account, folder, message, aliases, uidValidity));
     }
-    highestUid = Math.max(highestUid, uidNext - 1);
+    const highestUid = Math.max(Number(folder.last_uid || 0), uidNext - 1);
     await pool.query(
       `UPDATE mail_folders SET last_uid = $1, uid_validity = $2,
        history_synced_at = COALESCE(history_synced_at, NOW()),
@@ -321,6 +344,7 @@ async function syncAccount(account, sessions = imapSessions, notification = fals
       'SELECT id, address, enabled, bound_since FROM aliases WHERE mail_account_id = $1', [id]
     );
     const errors = [];
+    let incomplete = false;
     for (const folder of folders) {
       try {
         // EXISTS changes the count, but not necessarily UIDNEXT. The lock alone reuses cached state.
@@ -329,10 +353,12 @@ async function syncAccount(account, sessions = imapSessions, notification = fals
         await syncFolder(client, account, folder, aliasResult.rows);
       } catch (error) {
         if (account.reconciliation || !client.usable) throw error;
+        if (error instanceof IncompleteFetchError) incomplete = true;
         errors.push(`${folder.path}: ${error.message}`);
       }
     }
     if (account.reconciliation) return;
+    if (incomplete) throw new IncompleteFetchError(errors.join(' / '));
     if (errors.length) throw new Error(errors.join(' / '));
     if (inboxOnly) {
       // The periodic full scan must still run even under continuous INBOX traffic.
@@ -348,8 +374,9 @@ async function syncAccount(account, sessions = imapSessions, notification = fals
   } catch (error) {
     if (account.reconciliation) throw error;
     const classified = classifyError(error);
-    const reconnect = (reused || sessions.reconnecting(id)) && classified.status !== 'login_failed' &&
-      (client?.usable === false || classified.status === 'timeout' || error.code === 'NoConnection');
+    const reconnect = error instanceof IncompleteFetchError ||
+      ((reused || sessions.reconnecting(id)) && classified.status !== 'login_failed' &&
+       (client?.usable === false || classified.status === 'timeout' || error.code === 'NoConnection'));
     const delay = sessions.failed(id, reconnect);
     await pool.query(
       `UPDATE mail_accounts SET status = 'error', verification_status = $1,

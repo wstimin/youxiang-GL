@@ -304,7 +304,7 @@ async function listenForCodes(watch, tokens) {
 }
 
 function hasBatchReceivers() {
-  return displayedBatch.some(item => item.status === 'waiting' || item.status === 'received');
+  return displayedBatch.some(item => ['waiting','received','unavailable'].includes(item.status));
 }
 
 function syncCodeWatch() {
@@ -690,15 +690,36 @@ function splitQueryTokens(tokens, size = 50) {
 }
 
 async function requestBatchTokens(url, tokens, extra = {}) {
-  const results = [];
-  for (const [batchIndex, batch] of splitQueryTokens(tokens).entries()) {
-    const data = await request(url, { ...extra, tokens: batch });
-    for (const item of data.results || []) results.push({ ...item, index: batchIndex * 50 + item.index });
+  const results = tokens.map((_,index) => ({index,status:'unavailable',message:null,messages:[]}));
+  const batches = splitQueryTokens(tokens);
+  const jobs = batches.entries();
+  async function run() {
+    for (const [batchIndex,batch] of jobs) {
+      const offset = batchIndex * 50;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          const data = await request(url, { ...extra, tokens: batch });
+          if (!Array.isArray(data.results) || data.results.length !== batch.length ||
+              !data.results.every((item,index) => item?.index === index && item.status)) {
+            throw new Error('批量查询结果不完整');
+          }
+          for (const item of data.results) results[offset+item.index] = {...item,index:offset+item.index};
+          break;
+        } catch (error) {
+          const temporary = !error.status || error.status >= 500 || [408,429].includes(error.status);
+          if (attempt || !temporary) break;
+          await new Promise(resolve => setTimeout(resolve, 400 + Math.random()*300));
+        }
+      }
+    }
   }
-  return { results, refreshAfterSeconds: 15 };
+  // Bound simultaneous requests per page. A failed group keeps its original positions.
+  await Promise.all([run(),run()]);
+  return {results, failed:results.filter(item => item.status === 'unavailable').length};
 }
 
 function mailBatchStatus(item) {
+  if (item.status === 'unavailable') return '<span class="batch-status waiting"><span></span>待重试</span>';
   if (item.status === 'received') return '<span class="batch-status received"><span></span>已收到</span>';
   if (item.status === 'waiting') return '<span class="batch-status waiting"><span></span>等待中</span>';
   if (item.status === 'invalid_format') return '<span class="batch-status invalid"><span></span>格式错误</span>';
@@ -709,7 +730,7 @@ function renderBatchRow(item) {
   return `<section class="batch-result-row batch-${item.status}">
       <div class="batch-result-identity"><span class="batch-row-index">${item.index + 1}</span><div><strong>${escapeHtml(item.address || `查询项 ${item.index + 1}`)}</strong><small data-batch-expiry>${item.address ? '验证码对应邮箱' : '独立查询密钥'}</small></div></div>
       <div class="batch-result-state">${mailBatchStatus(item)}</div>
-      <div class="batch-result-code">${item.message ? `<strong>${escapeHtml(item.message.code)}</strong><small>发件人：${escapeHtml(item.message.sender || '未知发件人')}</small>` : `<strong>------</strong><small>${item.status === 'invalid_format' ? '请使用 cv_ 密钥或邮箱--密钥格式' : item.status === 'invalid' ? '查询密钥不存在或已失效' : activeBatchKeyword ? '暂无匹配的有效验证码' : '等待最新验证码'}</small>`}</div>
+      <div class="batch-result-code">${item.message ? `<strong>${escapeHtml(item.message.code)}</strong><small>发件人：${escapeHtml(item.message.sender || '未知发件人')}</small>` : `<strong>------</strong><small>${item.status === 'unavailable' ? '本次查询失败，将自动重试' : item.status === 'invalid_format' ? '请使用 cv_ 密钥或邮箱--密钥格式' : item.status === 'invalid' ? '查询密钥不存在或已失效' : activeBatchKeyword ? '暂无匹配的有效验证码' : '等待最新验证码'}</small>`}</div>
       <div class="batch-result-action">${item.message ? `<button class="btn btn-secondary btn-icon" type="button" data-copy-batch-code="${item.index}" title="复制验证码" aria-label="复制验证码"><i data-lucide="copy" class="icon"></i></button>` : ''}</div>
     </section>`;
 }
@@ -733,7 +754,9 @@ function renderMailBatch(data) {
     index,address,status:status==='received' && !codes[i] ? 'waiting' : status,message:codes[i]
   }));
   const received = rows.filter(item => item.status === 'received').length;
-  const waiting = rows.filter(item => item.status === 'waiting').length;
+  const failed = rows.filter(item => item.status === 'unavailable').length;
+  const waiting = rows.filter(item => item.status === 'waiting').length + failed;
+  mailBatchErrorBox.textContent = failed ? `有 ${failed} 个查询项暂时失败，将自动重试。` : '';
   const invalid = rows.length - received - waiting;
   const reset = !displayedBatch.length || displayedBatch.length !== rows.length;
   if (reset) mailBatchResultBox.innerHTML = `<div class="batch-result-scroll"><div class="batch-result-list"></div></div>`;
@@ -807,6 +830,7 @@ function parseBatchInboxTokens(value = batchInboxTokensInput.value) {
 }
 
 function batchInboxStateLabel(item) {
+  if (item.status === 'unavailable') return '<span class="batch-inbox-state delayed"><span></span>查询失败</span>';
   if (item.status === 'invalid_format') return '<span class="batch-inbox-state invalid"><span></span>格式错误</span>';
   if (item.status === 'invalid') return '<span class="batch-inbox-state invalid"><span></span>密钥无效</span>';
   if (item.mailbox?.state === 'delayed') return '<span class="batch-inbox-state delayed"><span></span>同步延迟</span>';
@@ -845,11 +869,11 @@ function renderBatchInboxMailboxes() {
     const count = Number(mailbox?.matchedMessages || 0);
     const countLabel = batchInboxState.keyword ? `${count} 封匹配 / ${Number(mailbox?.totalMessages || 0)} 封` : `${Number(mailbox?.totalMessages || 0)} 封`;
     const title = mailbox?.address || `查询项 ${item.index + 1}`;
-    const latest = mailbox?.lastMessageAt ? `最近 ${formatMailDate(mailbox.lastMessageAt, true)}` : '暂无邮件';
+    const latest = item.status === 'unavailable' ? '请刷新重试' : mailbox?.lastMessageAt ? `最近 ${formatMailDate(mailbox.lastMessageAt, true)}` : '暂无邮件';
     const invalid = item.status === 'invalid' || item.status === 'invalid_format';
     return `<button class="batch-inbox-mailbox ${batchInboxState.selectedMailboxIndex === item.index ? 'active' : ''} ${invalid ? 'is-invalid' : ''}" type="button" data-batch-inbox-mailbox="${item.index}">
       <span class="batch-inbox-group-index">${item.index + 1}</span>
-      <span class="batch-inbox-group-identity"><strong>${escapeHtml(title)}</strong><small>${escapeHtml(countLabel)} · ${escapeHtml(latest)}</small></span>
+      <span class="batch-inbox-group-identity"><strong>${escapeHtml(title)}</strong><small>${mailbox ? escapeHtml(countLabel) + ' · ' : ''}${escapeHtml(latest)}</small></span>
       <span class="batch-inbox-group-state">${batchInboxStateLabel(item)}</span>
       <i data-lucide="chevron-right" class="batch-inbox-mailbox-arrow"></i>
     </button>`;
@@ -865,6 +889,8 @@ function renderBatchInboxMessages() {
   batchInboxSelectedMailbox.textContent = title;
   if (!item) {
     batchInboxMessages.innerHTML = '<div class="batch-inbox-empty"><i data-lucide="mail-search"></i><span>请选择一个邮箱查看邮件。</span></div>';
+  } else if (item.status === 'unavailable') {
+    batchInboxMessages.innerHTML = '<div class="batch-inbox-empty"><span>本次查询失败，请点击右上角刷新重试。</span></div>';
   } else if (item.status === 'invalid_format') {
     batchInboxMessages.innerHTML = '<div class="batch-inbox-empty"><i data-lucide="key-round"></i><span>格式错误，请使用 cv_ 密钥或邮箱--密钥格式。</span></div>';
   } else if (item.status === 'invalid') {
@@ -905,15 +931,17 @@ function selectBatchInboxMailbox(index, { navigate = false } = {}) {
 
 function renderBatchInbox() {
   const results = batchInboxState.results;
-  const valid = results.filter((item) => item.status !== 'invalid' && item.status !== 'invalid_format');
-  const invalid = results.length - valid.length;
+  const valid = results.filter(item => item.mailbox);
+  const failed = results.filter(item => item.status === 'unavailable').length;
+  const invalid = results.length - valid.length - failed;
   const withMail = valid.filter((item) => Number(item.mailbox?.matchedMessages || 0) > 0).length;
   const total = valid.reduce((sum, item) => sum + Number(item.mailbox?.totalMessages || 0), 0);
   const matched = valid.reduce((sum, item) => sum + Number(item.mailbox?.matchedMessages || 0), 0);
   batchInboxSummary.innerHTML = `<div><span>邮箱</span><strong>${valid.length}</strong></div><div><span>${batchInboxState.keyword ? '匹配邮箱' : '有邮件'}</span><strong>${withMail}</strong></div><div><span>${batchInboxState.keyword ? '匹配邮件' : '邮件总数'}</span><strong>${batchInboxState.keyword ? matched : total}</strong></div><div><span>无效密钥</span><strong>${invalid}</strong></div>`;
   renderBatchInboxMailboxes();
   renderBatchInboxMessages();
-  batchInboxStatus.textContent = batchInboxState.keyword ? `正在显示“${batchInboxState.keyword}”的分组搜索结果` : `已加载 ${results.length} 个查询项`;
+  batchInboxStatus.classList.toggle('sr-only',!failed);
+  batchInboxStatus.textContent = failed ? `有 ${failed} 个查询项加载失败，请刷新重试。` : batchInboxState.keyword ? `正在显示“${batchInboxState.keyword}”的分组搜索结果` : `已加载 ${results.length} 个查询项`;
   renderIcons();
 }
 
@@ -930,12 +958,15 @@ async function loadBatchInbox({ preserveSelection = true, errorBox = batchInboxE
   try {
     const keyword = batchInboxSearchInput.value.trim();
     const data = await requestBatchTokens('/api/query/batch-inbox', activeBatchInboxTokens, { keyword, limitPerMailbox: 20 });
-    batchInboxState.results = Array.isArray(data.results) ? data.results : [];
+    if (data.failed === data.results.length && (!batchInboxState.initialized || batchInboxImportDialog.open)) {
+      throw new Error('批量查询暂时失败，请稍后重试。');
+    }
+    batchInboxState.results = data.results;
     batchInboxState.keyword = keyword;
     const preserved = preserveSelection && (batchInboxState.results.find((item) => previousAddress && item.mailbox?.address === previousAddress)
       || batchInboxState.results.find((item) => item.index === previousIndex));
     const firstWithMail = batchInboxState.results.find((item) => item.status !== 'invalid' && item.status !== 'invalid_format' && Number(item.mailbox?.matchedMessages || 0) > 0);
-    const firstValid = batchInboxState.results.find((item) => item.status !== 'invalid' && item.status !== 'invalid_format');
+    const firstValid = batchInboxState.results.find(item => item.mailbox);
     const initial = preserved || firstWithMail || firstValid || batchInboxState.results[0] || null;
     batchInboxState.selectedMailboxIndex = initial?.index ?? null;
     const keepDetail = previousMessage!==null && previousMessage===batchInboxState.selectedMessageId &&
