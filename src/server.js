@@ -223,6 +223,7 @@ function publicMailboxResponse(alias, stats, runtime) {
     lastSyncedAt: alias.last_synced_at,
     lastCheckedAt: alias.last_checked_at,
     lastMessageAt: stats.latest_received_at,
+    oldestMessageAt: stats.oldest_received_at,
     totalMessages: stats.total_count,
     refreshAfterSeconds: runtime?.refresh || defaultMailRefreshSeconds()
   };
@@ -435,6 +436,7 @@ app.post('/api/query', async (req, res, next) => {
       [alias.id, keyword, codeOnly, cursor.receivedAt, cursor.id, limit + 1, searchDays]
     ), pool.query(
       `SELECT COUNT(*)::int AS total_count,
+              MIN(received_at) AS oldest_received_at,
               MAX(received_at) AS latest_received_at
        FROM mail_messages
        WHERE alias_id = $1 AND mail_expires_at > NOW()
@@ -741,8 +743,8 @@ app.get('/api/admin/state', ...adminApi(async (req, res) => {
       (SELECT COUNT(*) FROM audit_logs WHERE action = 'query_failed' AND created_at >= CURRENT_DATE)::int AS query_failures_today,
       (SELECT COUNT(*) FROM audit_logs WHERE action = 'totp_converted' AND created_at >= CURRENT_DATE)::int AS totp_conversions_today,
       (SELECT COUNT(*) FROM audit_logs WHERE action = 'login_failed' AND created_at >= CURRENT_DATE)::int AS login_failures_today,
-      (SELECT COUNT(*) FROM mail_messages WHERE received_at >= CURRENT_DATE AND received_at < CURRENT_DATE + INTERVAL '1 day')::int AS mail_received_today,
-      (SELECT COUNT(*) FROM mail_messages WHERE received_at >= CURRENT_DATE - INTERVAL '1 day' AND received_at < CURRENT_DATE)::int AS mail_received_yesterday,
+      (SELECT COUNT(*) FROM mail_messages WHERE mail_expires_at > NOW() AND received_at >= CURRENT_DATE AND received_at < CURRENT_DATE + INTERVAL '1 day')::int AS mail_received_today,
+      (SELECT COUNT(*) FROM mail_messages WHERE mail_expires_at > NOW() AND received_at >= CURRENT_DATE - INTERVAL '1 day' AND received_at < CURRENT_DATE)::int AS mail_received_yesterday,
       (SELECT COUNT(*) FROM mail_accounts)::int AS mail_accounts,
       (SELECT count(*) FROM api_sources WHERE last_error IS NOT NULL AND last_error<>'')::int AS source_errors,
       (SELECT COUNT(*) FROM mail_accounts WHERE enabled AND status='error')::int AS errors,
@@ -751,8 +753,8 @@ app.get('/api/admin/state', ...adminApi(async (req, res) => {
       (SELECT COUNT(*) FROM aliases WHERE enabled = FALSE)::int AS disabled_aliases,
       (SELECT COUNT(*) FROM aliases WHERE token_encrypted IS NOT NULL)::int AS recoverable_aliases,
       (SELECT COUNT(*) FROM aliases WHERE created_at >= CURRENT_DATE - INTERVAL '6 days')::int AS aliases_created_last_7_days,
-      (SELECT COUNT(*) FROM mail_messages WHERE code_expires_at IS NOT NULL AND received_at >= CURRENT_DATE AND received_at < CURRENT_DATE + INTERVAL '1 day')::int AS codes_extracted_today,
-      (SELECT COUNT(*) FROM mail_messages WHERE code_expires_at IS NOT NULL AND received_at >= CURRENT_DATE - INTERVAL '1 day' AND received_at < CURRENT_DATE)::int AS codes_extracted_yesterday,
+      (SELECT COUNT(*) FROM mail_messages WHERE mail_expires_at > NOW() AND code_expires_at IS NOT NULL AND received_at >= CURRENT_DATE AND received_at < CURRENT_DATE + INTERVAL '1 day')::int AS codes_extracted_today,
+      (SELECT COUNT(*) FROM mail_messages WHERE mail_expires_at > NOW() AND code_expires_at IS NOT NULL AND received_at >= CURRENT_DATE - INTERVAL '1 day' AND received_at < CURRENT_DATE)::int AS codes_extracted_yesterday,
       (SELECT COUNT(*) FROM totp_entries)::int AS totp_accounts,
       (SELECT COUNT(*) FROM totp_entries WHERE created_at >= CURRENT_DATE AND created_at < CURRENT_DATE + INTERVAL '1 day')::int AS totp_created_today`),
     pool.query(
@@ -765,7 +767,7 @@ app.get('/api/admin/state', ...adminApi(async (req, res) => {
       FROM sessions WHERE user_id = $2 AND expires_at > NOW() ORDER BY created_at DESC`, [currentSessionHash, req.admin.id]),
     pool.query(`SELECT to_char(current_date - n, 'MM/DD') AS label, count(m.id)::int AS count
       FROM generate_series(6, 0, -1) AS n LEFT JOIN mail_messages m
-      ON m.received_at >= current_date - n AND m.received_at < current_date - n + 1 GROUP BY n ORDER BY n DESC`)
+      ON m.mail_expires_at > NOW() AND m.received_at >= current_date - n AND m.received_at < current_date - n + 1 GROUP BY n ORDER BY n DESC`)
   ]);
   const config = await settings();
   const maintenance = await pool.query('SELECT operation,status,step FROM maintenance_jobs ORDER BY id DESC LIMIT 1');
@@ -814,8 +816,8 @@ app.get('/api/admin/lists/:resource', ...adminApi(async (req, res) => {
     countSql = `SELECT COUNT(*)::int AS total FROM aliases a ${where}`;
     rowsSql = `SELECT a.id, a.mail_account_id, m.email AS mail_account_email, a.address, a.label, a.enabled,
       a.token_hint, a.token_expires_at, a.created_at,
-      (SELECT count(*)::int FROM mail_messages WHERE alias_id = a.id) AS message_count, (a.token_encrypted IS NOT NULL) AS token_recoverable,
-      (SELECT received_at FROM mail_messages v WHERE v.alias_id = a.id ORDER BY received_at DESC LIMIT 1) AS last_received_at
+      (SELECT count(*)::int FROM mail_messages WHERE alias_id = a.id AND mail_expires_at > NOW()) AS message_count, (a.token_encrypted IS NOT NULL) AS token_recoverable,
+      (SELECT received_at FROM mail_messages v WHERE v.alias_id = a.id AND v.mail_expires_at > NOW() ORDER BY received_at DESC LIMIT 1) AS last_received_at
       FROM aliases a JOIN mail_accounts m ON m.id = a.mail_account_id ${where}
       ORDER BY a.id DESC LIMIT $4 OFFSET $5`;
   } else if (resource === 'totp') {
@@ -826,7 +828,10 @@ app.get('/api/admin/lists/:resource', ...adminApi(async (req, res) => {
       FROM totp_entries ${where} ORDER BY id DESC LIMIT $2 OFFSET $3`;
   } else if (resource === 'unmatched') {
     params = [keyword];
-    const where = `WHERE ($1 = '' OR sender ILIKE '%' || $1 || '%' OR subject ILIKE '%' || $1 || '%' OR recipient_headers ILIKE '%' || $1 || '%')`;
+    const where = `WHERE ($1 = '' OR sender ILIKE '%' || $1 || '%' OR subject ILIKE '%' || $1 || '%' OR recipient_headers ILIKE '%' || $1 || '%')
+      AND EXISTS (SELECT 1 FROM mail_messages m
+        WHERE m.mail_account_id = unmatched_messages.mail_account_id AND m.message_id = unmatched_messages.message_key
+          AND m.mail_expires_at > NOW())`;
     countSql = `SELECT COUNT(*)::int AS total FROM unmatched_messages ${where}`;
     rowsSql = `SELECT id, mail_account_id, sender, subject, mailbox_paths, recipient_headers, received_at
       FROM unmatched_messages ${where} ORDER BY received_at DESC, id DESC LIMIT $2 OFFSET $3`;

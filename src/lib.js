@@ -31,9 +31,36 @@ function defaultMailRefreshSeconds() {
   return Number.isInteger(seconds) ? Math.max(15, Math.min(300, seconds)) : 15;
 }
 
+function defaultMailRetentionDays() {
+  const days = Number(process.env.MAIL_RETENTION_DAYS || 7);
+  return Number.isInteger(days) ? Math.max(1, Math.min(30, days)) : 7;
+}
+
+// Serialize a policy change with incoming messages. Only the first process on
+// upgrade (or a change in effective days) needs to rewrite historical deadlines.
+async function applyMailRetention(db) {
+  const {rows} = await db.query(
+    `UPDATE system_settings SET applied_retention_days = COALESCE(retention_days, $1)
+     WHERE applied_retention_days IS DISTINCT FROM COALESCE(retention_days, $1)
+     RETURNING applied_retention_days`, [defaultMailRetentionDays()]
+  );
+  if (!rows.length) return;
+  const days = rows[0].applied_retention_days;
+  if (!Number.isInteger(days) || days < 1 || days > 30) throw new Error('Invalid mail retention');
+  // Never restore expired content or move a message's original received time.
+  for (const table of ['mail_messages', 'verification_messages']) {
+    await db.query(`DELETE FROM ${table}
+      WHERE mail_expires_at <= NOW() OR received_at <= NOW() - $1::int * interval '24 hours'`, [days]);
+    await db.query(`UPDATE ${table} SET mail_expires_at = received_at + $1::int * interval '24 hours'
+      WHERE mail_expires_at IS DISTINCT FROM received_at + $1::int * interval '24 hours'`, [days]);
+  }
+  await db.query("DELETE FROM unmatched_messages WHERE received_at <= NOW() - $1::int * interval '24 hours'", [days]);
+}
+
 async function initDatabase() {
   const schema = fs.readFileSync(path.join(__dirname, 'schema.sql'), 'utf8');
   await pool.query(schema);
+  await transaction(applyMailRetention);
   // Web and worker can both start the upgrade. Claim and apply it atomically.
   await pool.query(`
     WITH claimed AS (
@@ -143,7 +170,6 @@ async function audit({ actor, action, target = '', ip = '', detail = '' }, db = 
 }
 
 async function cleanExpired() {
-  const mailRetentionDays = Math.max(1, Math.min(30, Number(process.env.MAIL_RETENTION_DAYS || 7)));
   const unmatchedRetentionDays = Math.max(1, Math.min(365, Number(process.env.UNMATCHED_RETENTION_DAYS || 14)));
   const auditRetentionDays = Math.max(7, Math.min(3650, Number(process.env.AUDIT_RETENTION_DAYS || 90)));
   await pool.query("DELETE FROM mail_reconciliation WHERE status IN ('completed','failed','undone','ready') AND updated_at < NOW()-interval '90 days'");
@@ -156,18 +182,14 @@ async function cleanExpired() {
      SET code_encrypted = NULL, code_masked = NULL
      WHERE expires_at < NOW() AND code_encrypted IS NOT NULL`
   );
-  await pool.query(
-    `DELETE FROM verification_messages
-     WHERE mail_expires_at < NOW()
-       OR (mail_expires_at IS NULL AND received_at < NOW() - ($1::text || ' days')::interval)`,
-    [String(mailRetentionDays)]
-  );
+  await pool.query('DELETE FROM verification_messages WHERE mail_expires_at <= NOW()');
   await pool.query(`UPDATE mail_messages SET code_encrypted = NULL, code_masked = NULL
     WHERE code_expires_at <= NOW() AND code_encrypted IS NOT NULL`);
-  await pool.query('DELETE FROM mail_messages WHERE mail_expires_at < NOW()');
+  await pool.query('DELETE FROM mail_messages WHERE mail_expires_at <= NOW()');
   await pool.query(
-    "DELETE FROM unmatched_messages WHERE created_at < NOW() - ($1::text || ' days')::interval",
-    [String(unmatchedRetentionDays)]
+    `DELETE FROM unmatched_messages WHERE created_at <= NOW() - $1::int * interval '24 hours'
+       OR received_at <= NOW() - (SELECT COALESCE(retention_days, $2::int) FROM system_settings) * interval '24 hours'`,
+    [unmatchedRetentionDays, defaultMailRetentionDays()]
   );
   await pool.query(
     "DELETE FROM audit_logs WHERE created_at < NOW() - ($1::text || ' days')::interval",
@@ -205,6 +227,8 @@ module.exports = {
   pool,
   initDatabase,
   defaultMailRefreshSeconds,
+  defaultMailRetentionDays,
+  applyMailRetention,
   randomToken,
   digest,
   encrypt,

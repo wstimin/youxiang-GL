@@ -8,14 +8,14 @@ const { accessFor } = require('./microsoft');
 const { mailProviders } = require('./mailboxes');
 const { syncSources } = require('./sources');
 const { simpleParser } = require('mailparser');
-const { pool, initDatabase, decrypt, encrypt, cleanExpired, updateRuntimeStatus, transaction, audit } = require('./lib');
+const { pool, initDatabase, defaultMailRetentionDays, decrypt, encrypt, cleanExpired, updateRuntimeStatus, transaction, audit } = require('./lib');
 const { extractBodyText, extractCode, recipientAddresses, findAlias } = require('./extract');
 
 const { settings, checkRelease } = require('./operations');
 const { watchTag } = require('./code-watch');
 const codeTtlMinutes = Math.max(1, Math.min(60, Number(process.env.CODE_TTL_MINUTES || 10)));
 const maxMessageBytes = Math.max(64 * 1024, Number(process.env.MAX_MESSAGE_BYTES || 1024 * 1024));
-let mailRetentionDays = Math.max(1, Math.min(30, Number(process.env.MAIL_RETENTION_DAYS || 7)));
+let mailRetentionDays = defaultMailRetentionDays();
 const maxBodyChars = Math.max(1000, Math.min(500000, Number(process.env.MAX_BODY_CHARS || 200000)));
 const globalConcurrency = Math.max(1, Math.min(10, Number(process.env.MAIL_WORKER_CONCURRENCY || 5)));
 const providerConcurrency = Object.freeze({
@@ -110,12 +110,18 @@ async function processMessage(account, folder, message, aliases, uidValidity) {
   const truncated = (mapped ? message.truncated : message.size > message.source.length) || text.length > maxBodyChars;
   const bodyText = text.slice(0, maxBodyChars);
   const expiresAt = new Date(receivedAt.getTime() + codeTtlMinutes * 60 * 1000);
-  const mailExpiresAt = new Date(receivedAt.getTime() + mailRetentionDays * 24 * 60 * 60 * 1000);
 
-  if (mailExpiresAt <= new Date()) return;
   const extracted = expiresAt <= new Date() ? null : mapped?.code ? {code:mapped.code,confidence:100} : extractCode(subject, bodyText, '');
 
   return transaction(async db => {
+    // A settings change must either include this insert or finish before we read
+    // the new deadline. The polling cycle's cached days only size the backfill.
+    const {rows:[policy]} = await db.query(
+      'SELECT COALESCE(retention_days, $1::int) AS days FROM system_settings FOR SHARE',
+      [defaultMailRetentionDays()]
+    );
+    const mailExpiresAt = new Date(receivedAt.getTime() + policy.days * 86400000);
+    if (mailExpiresAt <= new Date()) return;
     let notifyTag;
     if (alias) {
       const live = await db.query(

@@ -281,6 +281,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS mail_messages_account_message_nonempty_idx
   ON mail_messages(mail_account_id, message_id)
   WHERE message_id <> '';
 
+CREATE INDEX IF NOT EXISTS mail_messages_expiry_idx ON mail_messages(mail_expires_at);
 CREATE INDEX IF NOT EXISTS mail_messages_recent_idx ON mail_messages(received_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS mail_messages_alias_recent_idx ON mail_messages(alias_id, received_at DESC, id DESC);
 
@@ -422,6 +423,7 @@ ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS allowed_emails TEXT[] NOT NULL DEF
 ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS setup_domain TEXT;
 ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS login_path TEXT NOT NULL DEFAULT '/admin/login';
 ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS retention_days INTEGER;
+ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS applied_retention_days INTEGER;
 ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS purchase_url TEXT NOT NULL DEFAULT '';
 ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS schema_version INTEGER NOT NULL DEFAULT 1;
 
@@ -447,6 +449,7 @@ CREATE TABLE IF NOT EXISTS reconciliation_items (
   message_id BIGINT NOT NULL REFERENCES mail_messages(id) ON DELETE CASCADE,
   alias_id BIGINT, PRIMARY KEY(batch_id,message_id)
 );
+CREATE INDEX IF NOT EXISTS reconciliation_items_message_idx ON reconciliation_items(message_id);
 CREATE TABLE IF NOT EXISTS maintenance_jobs (
   id BIGSERIAL PRIMARY KEY, admin_id BIGINT REFERENCES users(id),
   operation TEXT NOT NULL CHECK(operation IN ('backup','verify','upgrade','rollback')),

@@ -20,7 +20,7 @@ test('matched mail stores encrypted plain text for seven days without attachment
   assert.match(schema, /INTERVAL '7 days'/);
   assert.match(schema, /verification_messages_mail_expires_idx/);
   assert.match(schema, /body_sync_completed_at TIMESTAMPTZ/);
-  assert.match(worker, /MAIL_RETENTION_DAYS \|\| 7/);
+  assert.match(lib, /MAIL_RETENTION_DAYS \|\| 7/);
   assert.match(worker, /MAX_BODY_CHARS \|\| 200000/);
   assert.match(worker, /skipHtmlToText: true/);
   assert.match(worker, /extractBodyText\(parsed\.text, parsed\.html\)/);
@@ -35,7 +35,7 @@ test('matched mail stores encrypted plain text for seven days without attachment
 test('cleanup separates code expiry from mail retention', () => {
   assert.match(lib, /SET code_encrypted = NULL, code_masked = NULL/);
   assert.match(lib, /WHERE expires_at < NOW\(\)/);
-  assert.match(lib, /DELETE FROM verification_messages[\s\S]*mail_expires_at < NOW\(\)/);
+  assert.match(lib, /DELETE FROM verification_messages[\s\S]*mail_expires_at <= NOW\(\)/);
   assert.doesNotMatch(lib, /DELETE FROM verification_messages WHERE expires_at < NOW\(\)/);
 });
 

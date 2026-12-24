@@ -74,7 +74,7 @@ test('mail, alias, and TOTP records have scoped edit routes', () => {
   for (const script of ['expiry','grant-controls','key-editor','source-editor']) {
     assert.ok(adminHtml.includes('/assets/'+script+'.js?v=121-1'));
   }
-  assert.match(adminHtml, /operations\.js\?v=125-1/);
+  assert.match(adminHtml, /operations\.js\?v=129-1/);
   assert.match(adminHtml, /admin-design\.css\?v=123-1/);
   assert.match(adminHtml, /integrations\.js\?v=121-1/);
   assert.doesNotMatch(adminHtml, /styles\.css/);
@@ -163,7 +163,7 @@ test('overview cards and page actions expose existing admin functions', () => {
   assert.match(server, /AS codes_extracted_yesterday/);
   assert.match(server, /AS totp_accounts/);
   assert.match(server, /AS totp_created_today/);
-  assert.match(server, /FROM mail_messages WHERE code_expires_at IS NOT NULL/);
+  assert.match(server, /FROM mail_messages WHERE mail_expires_at > NOW\(\) AND code_expires_at IS NOT NULL/);
   assert.match(adminDesign, /\.stat-change\.up/);
   assert.match(adminDesign, /\.stat-change\.down/);
   assert.match(adminDesign, /\.stat-change\.neutral/);

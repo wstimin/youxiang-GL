@@ -1,6 +1,6 @@
 'use strict';
 
-const { pool, transaction, audit, extractClientIp, normalizeEmail, decrypt, defaultMailRefreshSeconds } = require('./lib');
+const { pool, transaction, audit, extractClientIp, normalizeEmail, decrypt, defaultMailRefreshSeconds, defaultMailRetentionDays, applyMailRetention } = require('./lib');
 const { recipientAddresses } = require('./extract');
 const { expiryDate } = require('../public/expiry');
 const { version } = require('../package.json');
@@ -12,7 +12,7 @@ async function settings() {
   const result = await pool.query(settingsSql, [
     Math.max(5, Number(process.env.IMAP_POLL_SECONDS || 15)),
     defaultMailRefreshSeconds(),
-    Math.max(1, Math.min(30, Number(process.env.MAIL_RETENTION_DAYS || 7)))
+    defaultMailRetentionDays()
   ]);
   return result.rows[0];
 }
@@ -109,9 +109,12 @@ function registerOperations(app, adminApi) {
     if (!Number.isInteger(poll) || poll < 5 || poll > 300 || !Number.isInteger(refresh) || refresh < 15 || refresh > 300) {
       return res.status(400).json({ error:'收信间隔应为 5 至 300 秒，前台刷新间隔应为 15 至 300 秒' });
     }
-    await pool.query(`UPDATE system_settings SET poll_seconds=$1, refresh_seconds=$2,
-      retention_days=COALESCE($3,retention_days), purchase_url=COALESCE($4,purchase_url)`, [poll,refresh,retention,link ?? null]);
-    await audit({ actor:'user:' + req.admin.id, action:'system_settings', detail: 'poll=' + poll + ', refresh=' + refresh + ', retention=' + (retention ?? 'unchanged') + (link === undefined ? '' : ', purchase=' + (link ? 'on' : 'off')), ip:extractClientIp(req) });
+    await transaction(async db => {
+      await db.query(`UPDATE system_settings SET poll_seconds=$1, refresh_seconds=$2,
+        retention_days=COALESCE($3,retention_days), purchase_url=COALESCE($4,purchase_url)`, [poll,refresh,retention,link ?? null]);
+      await applyMailRetention(db);
+      await audit({ actor:'user:' + req.admin.id, action:'system_settings', detail: 'poll=' + poll + ', refresh=' + refresh + ', retention=' + (retention ?? 'unchanged') + (link === undefined ? '' : ', purchase=' + (link ? 'on' : 'off')), ip:extractClientIp(req) }, db);
+    });
     res.json({ ok:true });
   }));
   app.post('/api/admin/bulk/:resource', ...adminApi(async (req, res) => {

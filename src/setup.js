@@ -2,7 +2,7 @@
 
 const { timingSafeEqual } = require('node:crypto');
 const path = require('node:path');
-const { pool, transaction, normalizeEmail, validEmail, hashPassword, extractClientIp } = require('./lib');
+const { pool, transaction, applyMailRetention, normalizeEmail, validEmail, hashPassword, extractClientIp } = require('./lib');
 
 const panels = { '1panel':'1Panel', baota:'宝塔' };
 
@@ -71,6 +71,7 @@ function registerSetup(app, { adminNetwork, noStore, rateLimit }) {
       if (!lock.rowCount || lock.rows[0].setup_domain || (await db.query('SELECT 1 FROM users LIMIT 1')).rowCount) return false;
       await db.query('INSERT INTO users(email,password_hash) VALUES ($1,$2)', [normalizeEmail(email), hash]);
       await db.query('UPDATE system_settings SET setup_domain=$1, retention_days=$2', [domain, retention]);
+      await applyMailRetention(db);
       await db.query("INSERT INTO audit_logs(actor,action,detail) VALUES ('system','panel_setup',$1)", [panel]);
       return true;
     });

@@ -31,7 +31,7 @@ async function loadOperations(name) {
         <label class="field">邮件保留天数<input type="number" name="retention" min="1" max="30" required value="${config.retention}"></label>
         <label class="field">邮箱购买地址（可选）<input type="url" name="purchaseUrl" maxlength="2048" placeholder="https://shop.example.com" value="${escapeHtml(config.purchaseUrl)}">
           <small class="muted">填写后前台显示「邮箱购买」，清空并保存即可隐藏。</small></label>
-        <p class="muted">收信设置下轮生效，已有邮件按原到期时间清理。</p>
+        <p class="muted">保留期从收件时间起算，1 天为 24 小时。保存后立即应用于历史邮件，超期记录将从系统中删除，不影响原邮箱。</p>
         <button class="btn btn-primary">保存设置</button>
       </form></div>
     <div class="card"><div class="card-header"><h3>系统更新</h3><button type="button" class="btn btn-secondary">检查更新</button></div>

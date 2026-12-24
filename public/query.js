@@ -192,6 +192,22 @@ function formatSyncLabel(value) {
 function updateMailbox(data, state = mailState) {
   const mailbox = data?.mailbox;
   if (!mailbox) return;
+  if (state.filter === 'all' && state.resultsVisible) {
+    // A background poll can return no new mail while older rows have expired.
+    const oldest = mailbox.totalMessages === 0 ? Infinity : Date.parse(mailbox.oldestMessageAt);
+    let removed = false;
+    for (const row of mailMessageList.querySelectorAll('[data-message-id]')) {
+      if (Number(row.dataset.received) < oldest) {
+        row.remove();
+        removed = true;
+      }
+    }
+    if (state.selectedId !== null && state.selectedAt < oldest) resetMailDetail(state);
+    if (removed || mailbox.totalMessages === 0) {
+      state.cursor = null;
+      updateMailListState(0,state);
+    }
+  }
   state.mailbox = mailbox;
   if (state===mailState) renderMailSessionSummary();
 }
@@ -497,6 +513,7 @@ function setMailResultsVisible(visible) {
 
 function resetMailDetail(state = mailStates.all) {
   state.selectedId = null;
+  state.selectedAt = null;
   mailResultsPane.classList.remove('show-detail');
   mailDetail.classList.remove('mobile-visible');
   mailDetail.innerHTML = '<div class="public-detail-empty"><span class="public-detail-empty-icon public-symbol-icon" aria-hidden="true">📨</span><strong>选择一封邮件</strong><span>点击左侧邮件后，在这里查看邮件内容。</span></div>';
@@ -504,7 +521,7 @@ function resetMailDetail(state = mailStates.all) {
 }
 
 function renderMessageItem(message) {
-  return `<button class="public-message-item" type="button" data-message-id="${message.id}">
+  return `<button class="public-message-item" type="button" data-message-id="${message.id}" data-received="${Date.parse(message.receivedAt)}">
     <span class="public-message-row"><span class="public-sender"><span class="public-sender-avatar">${escapeHtml(String(message.sender || '?').trim().charAt(0).toUpperCase() || '?')}</span><strong>${escapeHtml(message.sender || '未知发件人')}</strong></span><time datetime="${escapeHtml(message.receivedAt)}">${escapeHtml(formatMailDate(message.receivedAt))}</time></span>
     <span class="public-message-copy"><span class="public-message-subject">${escapeHtml(message.subject || '无主题')}</span><span class="public-message-preview">${escapeHtml(message.bodyPreview || '这封邮件没有可显示的内容。')}</span></span>
     <i data-lucide="chevron-right" class="public-message-arrow"></i>
@@ -663,6 +680,7 @@ newMailBanner.addEventListener('click', async () => {
 async function openMailMessage(message, button) {
   const state = mailStates.all;
   state.selectedId = Number(message.id);
+  state.selectedAt = Date.parse(message.receivedAt);
   mailMessageList.querySelectorAll('.public-message-item').forEach((item) => item.classList.toggle('active', item === button));
   mailDetail.classList.add('mobile-visible');
   mailResultsPane.classList.add('show-detail');

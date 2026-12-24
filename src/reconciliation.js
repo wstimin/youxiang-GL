@@ -35,7 +35,7 @@ function registerReconciliation(app, adminApi) {
         // Never overwrite a subsequent manual decision. Keep the message for review.
         const detached = await db.query(`UPDATE mail_messages m SET alias_id=NULL
           FROM reconciliation_items i WHERE i.batch_id=$1 AND i.message_id=m.id AND m.alias_id=i.alias_id
-            AND m.mail_account_id=$2 AND NOT m.assignment_locked
+            AND m.mail_account_id=$2 AND NOT m.assignment_locked AND m.mail_expires_at>NOW()
           RETURNING m.id`,[id,batch.account_id]);
         await db.query(`INSERT INTO unmatched_messages(mail_account_id,message_key,sender,subject,mailbox_paths,received_at)
           SELECT mail_account_id,message_id,sender,subject,mailbox_paths,received_at FROM mail_messages
@@ -58,7 +58,7 @@ async function compareFolder(client, account, folder, validity, aliases, process
   const remote = await client.search({since},{uid:true});
   if (!Array.isArray(remote)) throw new Error('邮件夹检索失败');
   const {rows} = await pool.query(`SELECT l.uid FROM mail_message_locations l JOIN mail_messages m ON m.id=l.mail_message_id
-    WHERE l.mail_folder_id=$1 AND l.uid_validity=$2 AND m.received_at>=date_trunc('day',$3::timestamptz)`,[folder.id,validity,since]);
+    WHERE l.mail_folder_id=$1 AND l.uid_validity=$2 AND m.mail_expires_at>NOW() AND m.received_at>=date_trunc('day',$3::timestamptz)`,[folder.id,validity,since]);
   const known = new Set(rows.map(r => Number(r.uid)));
   const missing = remote.filter(uid=>!known.has(Number(uid)));
   const current = new Set(remote.map(Number));
