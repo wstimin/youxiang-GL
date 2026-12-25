@@ -14,10 +14,14 @@ const apiHelp = {
 
 读取邮箱地址
 GET /api/v1/query/aliases?limit=50&offset=0
-仅返回有效子邮箱的 id 和 address。将 nextOffset 作为下一页 offset，为 null 时结束。
+返回有效子邮箱的 id 和 address，已授权时附带 queryKey。将 nextOffset 作为下一页 offset，为 null 时结束。
 读取邮箱地址和读取验证码独立授权，获取两者时可在同一把查询密钥上同时勾选。
 
 获取子邮箱查询密钥（独立权限 aliasKey，默认关闭）
+与原接口权限同时开启时自动附带 queryKey，无需额外请求或传参。
+邮箱地址列表和批量查询放在各自的 items 项中。单条验证码、邮件列表、全文检索和正文放在响应顶层。
+等待验证码或邮件列表为空时也会附带。密钥无法恢复或邮箱失效时为 null，未授予 aliasKey 时不返回该字段。
+仅授予 aliasKey 时可按已知地址或编号使用以下独立接口。
 GET /api/v1/query/aliases/{子邮箱}/key
 POST /api/v1/query/batch/keys
 {"aliases":["alias@example.com","orders@example.com"]}
@@ -180,7 +184,7 @@ function openQueryTest() {
       </select></label>
       <label class="field">翻页游标<input name="cursor" placeholder="可选，填入 nextCursor"></label>
     </div>
-    <small class="muted" data-key-hint hidden>测试结果仅显示密钥末六位。正式接口返回完整密钥。</small>
+    <small class="muted">同时授权获取子邮箱查询密钥时，正式响应会包含完整 queryKey。这里仅展示末六位。</small>
     <button class="btn btn-primary">发送请求</button>
     <pre role="status" class="api-help" hidden></pre>
   </form>`);
@@ -203,7 +207,6 @@ function openQueryTest() {
     fields.aliases.previousElementSibling.textContent = batch ? '子邮箱地址或编号（逗号分隔）' : '子邮箱地址或编号';
     const addresses = operation === 'addresses';
     const keys = operation === 'key' || operation === 'batch/keys';
-    form.querySelector('[data-key-hint]').hidden = !keys;
     toggle('aliases', !addresses);
     toggle('offset', addresses);
     toggle('message', operation === 'body');
@@ -282,7 +285,8 @@ async function loadIntegration(kind, selected = 0, errors = false) {
     <td>${key.minutes} 分钟</td><td>${formatDate(key.last_used_at)}</td>
     <td><span class="badge">${!data.enabled ? '模块关闭' : !activeAccounts.has(String(key.account_id)) ? '母邮箱停用' : !valid(key) ? '同步失败' : '已启用'}</span></td>
     <td><div class="actions">${key.custom?`<button class="btn btn-secondary" data-custom-edit="${key.id}">编辑</button>`:''}<button class="btn btn-secondary" data-info="${key.id}">查看详情</button></div></td></tr>`) : [];
-  const logs = data.logs.map(row => `<tr><td>${formatDate(row.created_at)}</td><td>#${escapeHtml(row.target)}</td><td>${escapeHtml(permissionNames[row.action] || row.action)}</td><td>${escapeHtml(row.detail === 'ok' ? '成功' : row.detail)}</td></tr>`);
+  const actionLabel = action => action.split('+').map(p=>permissionNames[p] || p).join('＋');
+  const logs = data.logs.map(row => `<tr><td>${formatDate(row.created_at)}</td><td>#${escapeHtml(row.target)}</td><td>${escapeHtml(actionLabel(row.action))}</td><td>${escapeHtml(row.detail === 'ok' ? '成功' : row.detail)}</td></tr>`);
   const help = apiHelp[kind] + (source ? '' : '\n\n在密钥列表中选择「编辑」可修改范围和权限，选择「管理」可续期、暂停、恢复、重置或撤销。重置后需更换调用方的密钥。\n使用 Authorization: Bearer <密钥>，请求体为 JSON。列表每页最多 50 条。每个密钥每分钟限 60 次。\n400 参数错误，401 凭据无效或模块关闭，403 权限不足，404 未找到，429 请求过多。');
   const content = [table(['名称','授权范围','同步间隔','最近同步','状态','操作'],rows),table(['时间','对象','操作','结果'],logs),`<pre class="api-help">${escapeHtml(help)}</pre>`];
   section.innerHTML = `<div class="section-head"><div><h2>${title}</h2><p>${description}</p></div><div class="head-actions">

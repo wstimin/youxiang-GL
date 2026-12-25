@@ -91,6 +91,10 @@ function registerIntegrations(app, adminApi) {
           : await handler(req, key);
       } finally {
         const status = reply?.[0] ?? 500;
+        if (kind === 'query' && permission !== 'aliasKey' && status === 200 &&
+            (reply[1].queryKey || reply[1].items?.some(item => item.queryKey))) {
+          log.action += '+aliasKey';
+        }
         if (key.requests <= 61) await audit({ ...log, detail: status < 400 ? 'ok' : String(status) });
       }
       res.status(reply[0]).json(reply[1]);

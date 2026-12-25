@@ -77,8 +77,8 @@ test('mail, alias, and TOTP records have scoped edit routes', () => {
   }
   assert.match(adminHtml, /operations\.js\?v=130-1/);
   assert.match(adminHtml, /admin-design\.css\?v=130-1/);
-  assert.match(adminHtml, /key-editor\.js\?v=131-1/);
-  assert.match(adminHtml, /integrations\.js\?v=131-1/);
+  assert.match(adminHtml, /key-editor\.js\?v=132-1/);
+  assert.match(adminHtml, /integrations\.js\?v=132-1/);
   assert.doesNotMatch(adminHtml, /styles\.css/);
   assert.match(adminHtml, />管理中心</);
   assert.match(adminHtml, /<title>mail管理<\/title>/);

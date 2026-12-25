@@ -178,9 +178,13 @@ module.exports = async ({ t, call, query }) => {
     await get(encoded,'key',key,403);
     await call(path,{...config,permissions:['aliasKey','address','code','list']},'PATCH');
     assert.equal((await get(encoded,'key',key)).queryKey,renewed.token);
-    for (const data of [await addresses(key),await get(encoded,'code',key),await get(encoded,'messages',key)]) {
-      assert.ok(!JSON.stringify(data).includes(renewed.token));
-    }
+    assert.equal((await addresses(key)).items.find(item=>item.address===a.alias.address).queryKey,renewed.token);
+    assert.equal((await get(encoded,'code',key)).queryKey,renewed.token);
+    assert.equal((await get(encoded,'messages',key)).queryKey,renewed.token);
+    const stripped = {...config,permissions:['address','code','list']};
+    await call(path,stripped,'PATCH');
+    assert.ok(!('queryKey' in (await get(encoded,'code',key))));
+    await call(path,{...config,permissions:['aliasKey','address','code','list']},'PATCH');
     await call(path,{action:'pause'},'PATCH');
     await get(encoded,'key',key,401);
     await call(path,{action:'resume'},'PATCH');
@@ -209,7 +213,8 @@ module.exports = async ({ t, call, query }) => {
     await batch('keys',[first,id],parent,403);
     const newMessage = await insert(id,6,'017562','agent@example.test',0,8,account);
     for (const key of [parent,global,fixed]) {
-      assert.ok((await addresses(key)).items.some(item=>item.address===address));
+      assert.equal((await addresses(key)).items.find(item=>item.address===address).queryKey,originalKey);
+      assert.equal((await get(id,'code',key)).queryKey,originalKey);
       assert.equal((await get(address,'code',key)).code,'017562');
       assert.equal((await get(address,'key',key)).queryKey,originalKey);
       assert.equal((await get(id,'messages?keyword=hidden&fullText=true',key)).items[0].id,newMessage);
@@ -227,6 +232,9 @@ module.exports = async ({ t, call, query }) => {
     assert.equal((await batch('keys',[id],fixed)).items[0].queryKey,null);
     const rebound = (await get(address,'key',global)).queryKey;
     assert.ok(rebound.startsWith('cv_') && rebound!==originalKey);
+    assert.equal((await get(address,'messages',global)).queryKey,rebound);
+    assert.equal((await get(address,'messages',fixed)).queryKey,null);
+    assert.equal((await batch('codes',[id],fixed)).items[0].queryKey,null);
     await get(id,'messages/'+newMessage,parent,403);
     await get(id,'messages?keyword=hidden&fullText=true',parent,403);
     await get(id,'code',fixed,404);
@@ -237,11 +245,128 @@ module.exports = async ({ t, call, query }) => {
     await query('UPDATE aliases SET enabled=false WHERE id=$1',[id]);
     assert.ok(!(await addresses(global)).items.some(item=>item.address===address));
     await get(id,'key',global,404);
+    assert.equal((await batch('messages',[id],global)).items[0].queryKey,null);
     assert.deepEqual((await batch('keys',[address],global)).items,[{alias:address,status:'invalid',queryKey:null}]);
     await query("UPDATE aliases SET enabled=true,token_expires_at=now()-interval '1 minute' WHERE id=$1",[id]);
     assert.ok(!(await addresses(global)).items.some(item=>item.address===address));
     await get(id,'key',global,404);
+    assert.equal((await batch('messages',[id],global)).items[0].queryKey,null);
     assert.deepEqual((await batch('keys',[address],global)).items,[{alias:address,status:'invalid',queryKey:null}]);
+  });
+
+  await t.test('address pagination attaches keys past the first 50 only with both grants',async()=>{
+    const {createAlias} = require('../src/mailboxes');
+    const account = (await query("INSERT INTO mail_accounts(email,app_password_encrypted) VALUES ('pages@example.test','fixture') RETURNING id")).rows[0].id;
+    const addressOnly = await scoped('accounts',[account]);
+    const both = await scoped('accounts',[account],['address','aliasKey']);
+    const expected = new Map();
+    for (let i=0;i<123;i++) {
+      const row = await createAlias({query},account,'page-'+i+'@example.test','');
+      expected.set(row.alias.address,row.token);
+    }
+    const lengths = [];
+    let offset = 0;
+    do {
+      const page = await addresses(both,'?offset='+offset);
+      lengths.push(page.items.length);
+      for (const row of page.items) {
+        assert.ok(expected.has(row.address) && row.queryKey===expected.get(row.address));
+        assert.deepEqual(Object.keys(row).sort(),['address','id','queryKey']);
+        expected.delete(row.address);
+      }
+      offset = page.nextOffset;
+    } while (offset !== null);
+    assert.equal(expected.size,0);
+    assert.deepEqual(lengths,[50,50,23]);
+    const last = await addresses(addressOnly,'?offset=100');
+    assert.equal(last.items.length,23);
+    assert.ok(last.items.every(item=>!('queryKey' in item)));
+    await get(last.items[0].id,'code',both,403);
+    await get(last.items[0].id,'messages',both,403);
+  });
+
+  await t.test('mailbox-level key follows enabled endpoints and preserves the legacy response otherwise',async()=>{
+    const create = address => call('admin/aliases',{address,mailAccountId:1},'POST',201);
+    const a = await create('attach+one@example.test');
+    const b = await create('attach-two@example.test');
+    const scope = [a.alias.id,b.alias.id,first];
+    const mid = await insert(a.alias.id,201,'019378','sample@example.test',1,9);
+    const plain = await scoped('aliases',scope,['code','list','body','address']);
+    const extra = await scoped('aliases',scope,['code','list','body','address','aliasKey']);
+    const ref = encodeURIComponent(a.alias.address);
+    const refs = [b.alias.id,a.alias.address,first,b.alias.id];
+    const responses = async token => [
+      await get(ref,'code',token),
+      await get(ref,'messages',token),
+      await get(ref,'messages?status=code',token),
+      await get(ref,'messages?keyword=hidden&fullText=true',token),
+      await get(ref,'messages/'+mid,token),
+      await batch('codes',refs,token),
+      await batch('messages',refs,token)
+    ];
+    const old = await responses(plain);
+    const enriched = await responses(extra);
+    assert.ok(!JSON.stringify(old).includes('queryKey'));
+    assert.equal(enriched[0].code,'019378');
+    assert.equal(enriched[3].items[0].id,mid);
+    for (const item of enriched.slice(0,5)) {
+      assert.equal(item.queryKey,a.token);
+      delete item.queryKey;
+    }
+    for (const response of enriched.slice(5)) {
+      assert.deepEqual(response.items.map(r=>r.queryKey),[b.token,a.token,null,b.token]);
+      response.items.forEach(item=>{delete item.queryKey;});
+    }
+    assert.deepEqual(enriched,old);
+    assert.equal((await get(b.alias.id,'code',extra)).queryKey,b.token);
+    assert.equal((await get(b.alias.id,'messages',extra)).queryKey,b.token);
+    for (const op of ['codes','messages']) {
+      const error = await batch(op,[a.alias.id,other],extra,403);
+      assert.ok(!error.items && !error.queryKey);
+    }
+    const justCodes = await scoped('aliases',scope,['code','aliasKey']);
+    assert.equal((await get(ref,'code',justCodes)).queryKey,a.token);
+    await addresses(justCodes,'',403);
+    await get(ref,'messages',justCodes,403);
+    const logs = (await call(admin)).logs;
+    for (const op of ['code','list','body','batch_code','batch_list']) {
+      assert.ok(logs.some(row=>row.action===op+'+aliasKey' && row.detail==='ok'));
+    }
+    for (const value of [a.token,b.token,extra]) assert.ok(!JSON.stringify(logs).includes(value));
+    await query("UPDATE aliases SET token_encrypted='damaged' WHERE id=$1",[a.alias.id]);
+    const damaged = await get(ref,'code',extra);
+    assert.equal(damaged.code,'019378');
+    assert.equal(damaged.queryKey,null);
+  });
+
+  await t.test('in-flight queries never attach a replacement key or one from a revoked grant',async()=>{
+    const {pool,digest} = require('../src/lib');
+    const {alias} = await call('admin/aliases',{address:'changing@example.test',mailAccountId:1},'POST',201);
+    const grant = await scoped('aliases',[alias.id],['code','aliasKey']);
+    // Change the live database immediately after resolving the mailbox.
+    const duringRead = async change => {
+      const original = pool.query;
+      let changed = false;
+      pool.query = async (sql,args) => {
+        const result = await original(sql,args);
+        if (!changed && sql.includes('AS active FROM aliases a')) {
+          changed = true;
+          await change();
+        }
+        return result;
+      };
+      try {
+        const response = await get(alias.id,'code',grant);
+        assert.ok(changed);
+        assert.equal(response.queryKey,null);
+      } finally {
+        pool.query = original;
+      }
+    };
+    await duringRead(()=>call('admin/aliases/'+alias.id+'/regenerate',{}));
+    assert.ok((await get(alias.id,'code',grant)).queryKey.startsWith('cv_'));
+    await duringRead(()=>query("UPDATE api_keys SET permissions=ARRAY['code'],revision=revision+1 WHERE token_digest=$1",[digest(grant)]));
+    assert.ok(!('queryKey' in await get(alias.id,'code',grant)));
   });
 
   await t.test('expired messages and disabled query modules also block valid code grants',async()=>{

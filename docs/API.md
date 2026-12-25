@@ -1,6 +1,6 @@
 # CodeMail 外部接口
 
-三项功能在“API 管理”中单独配置，默认均关闭。管理员登录会话、前台 cv_ 查询密钥和外部密钥各自独立。只通过 HTTPS 发送密钥。只有查询 API 的专用接口在单独授权后可返回子邮箱前台查询密钥。外部接口不返回邮箱授权密码、2FA 密钥或密钥摘要。
+三项功能在“API 管理”中单独配置，默认均关闭。管理员登录会话、前台 cv_ 查询密钥和外部密钥各自独立。只通过 HTTPS 发送密钥。查询 API 只有在获得「获取子邮箱查询密钥」权限后才能返回前台查询密钥。外部接口不返回邮箱授权密码、2FA 密钥或密钥摘要。
 
 ## 应用授权
 
@@ -13,7 +13,7 @@
 
 ## 查询 API
 
-在后台进入「API 管理 → 查询 API」，选择授权范围，按需勾选权限并生成 `qry_` 密钥。升级到 v1.3.1 后，已有 API 密钥保留原授权，默认不具备获取子邮箱查询密钥的权限。前台 `cv_` 密钥、管理 API 的 `mgt_` 密钥和第三方凭据不能用于这些接口。
+在后台进入「API 管理 → 查询 API」，选择授权范围，按需勾选权限并生成 `qry_` 密钥。升级到 v1.3.2 后原有权限保留。已勾选「获取子邮箱查询密钥」的调用方会自动在其他已授权的查询结果中收到该密钥。前台 `cv_` 密钥、管理 API 的 `mgt_` 密钥和第三方凭据不能用于这些接口。
 
 ### 选择授权范围
 
@@ -33,7 +33,7 @@
 
 | 接口 | 所需权限 | 返回内容 |
 |---|---|---|
-| GET `/aliases` | 读取邮箱地址 `address` | 授权范围内已启用且未过期的子邮箱列表，仅含 `id`、`address` |
+| GET `/aliases` | 读取邮箱地址 `address` | 有效子邮箱的 `id`、`address` 和按权限返回的 `queryKey` |
 | GET `/aliases/{子邮箱}/key` | 获取子邮箱查询密钥 `aliasKey` | 该子邮箱当前有效的前台查询密钥 |
 | POST `/batch/keys` | 获取子邮箱查询密钥 `aliasKey` | 按请求顺序匹配每个子邮箱的查询密钥 |
 | GET `/aliases/{子邮箱}/code` | 读取验证码 `code` | 最新有效的邮件验证码、收信时间和失效时间 |
@@ -46,9 +46,31 @@
 
 ### 获取子邮箱查询密钥
 
-仅向可信平台授予「获取子邮箱查询密钥」权限。已知地址或编号时只需 `aliasKey`。需要拉取地址清单时另勾选「读取邮箱地址」。勾选新权限后，原地址、验证码和邮件接口的返回字段保持不变。管理 API 不提供此权限。
+仅向可信平台授予「获取子邮箱查询密钥」权限（`aliasKey`）。从 v1.3.2 起，勾选后原查询接口会自动附带 `queryKey`，不需要额外传参或再次请求。未授权时，响应省略该字段。原接口仍分别校验下表中的读取权限，单独勾选 `aliasKey` 只能调用取密钥的两个专用接口。管理 API 不提供此权限。
+
+| 原接口 | 还需授予 | 密钥位置 |
+|---|---|---|
+| GET `/aliases` | 读取邮箱地址 | 每个 `items[i].queryKey` 与同一项的 `address` 对应 |
+| GET `/aliases/{子邮箱}/code` | 读取验证码 | 响应顶层的 `queryKey`，等待验证码时也会返回 |
+| GET `/aliases/{子邮箱}/messages` | 读取列表 | 响应顶层的 `queryKey`，每页一次，空列表、筛选和全文检索均适用 |
+| GET `/aliases/{子邮箱}/messages/{邮件编号}` | 读取正文 | 响应顶层的 `queryKey` |
+| POST `/batch/codes`、`/batch/messages` | 分别为读取验证码、读取列表 | 每个 `items[i].queryKey` 与同一项的 `alias` 对应 |
+
+平台导出邮箱和密钥时，勾选「读取邮箱地址」和「获取子邮箱查询密钥」即可。直接调用原有 `GET /api/v1/query/aliases`，从每项中读取地址和密钥，按独立字段保存。下方示例省略了密钥正文。
+
+```json
+{"items":[{"id":"1","address":"orders@example.test","queryKey":"cv_…"}],"nextOffset":null}
+```
+
+每页最多 50 个邮箱，继续以 `nextOffset` 作为下一页的 `offset`，直到它为 `null`。批量查询仍按 1 至 50 个邮箱一组提交。密钥不可恢复、邮箱失效或读取途中授权或绑定发生变化时，原接口不会返回该密钥明文。仍有对应结果时 `queryKey` 为 `null`，请保留对应行并单独处理。错误响应不会附带密钥。
+
+**升级提示**　已获 `aliasKey` 权限的调用方应避免记录完整响应。后台接口测试仅展示密钥末六位，调用日志标明实际附带密钥的操作，不存储密钥正文。
 
 **持有 `cv_` 即可在前台查阅该邮箱的邮件与验证码。** API 授权到期、暂停或撤销后，已取得的子邮箱密钥仍按自身有效期生效。需收回时先停止相关授权，再重置对应子邮箱密钥。仍有权限的调用方可再次取得新密钥。
+
+#### 独立查询单个或多个密钥
+
+已知邮箱地址或编号时，仍可使用 v1.3.1 的独立接口。
 
 ```sh
 curl -H "Authorization: Bearer $QUERY_API_KEY" \
@@ -76,7 +98,7 @@ curl -H "Authorization: Bearer $QUERY_API_KEY" -H "Content-Type: application/jso
 
 ### 筛选和翻页
 
-- 地址列表按子邮箱编号升序排列，`limit` 取 1 至 50，默认 50。首次可传 `offset=0`，返回格式为 `{"items":[{"id":"1","address":"demo@example.test"}],"nextOffset":null}`。用 `nextOffset` 作为下次请求的 `offset`，为 null 时结束。该接口只列出系统中已登记的有效地址，不分配、占用或开通邮箱。
+- 地址列表按子邮箱编号升序排列，`limit` 取 1 至 50，默认 50。首次可传 `offset=0`，未授予 `aliasKey` 时返回格式为 `{"items":[{"id":"1","address":"demo@example.test"}],"nextOffset":null}`。用 `nextOffset` 作为下次请求的 `offset`，为 null 时结束。该接口只列出系统中已登记的有效地址，不分配、占用或开通邮箱。
 - 单个和批量取码、查询邮件列表均可传 `sender` 和 `keyword`，各最多 120 个字符。前者按发件人做不区分大小写的包含匹配，后者匹配发件人和主题。具备正文权限时关键词也匹配摘要，邮件列表会附带 `bodyPreview`。
 - 邮件列表附加 `status=code` 可像前台一样筛选含有效验证码的邮件，需同时授权列表和验证码。每项增加 `code`、`expiresAt` 和 `confidence`。
 - 单邮箱邮件列表支持 `fullText=true&keyword=通知&searchDays=7`，需要列表和正文权限。搜索范围为 1 至 30 天，默认 30 天且受实际留存期限制。全文搜索不能和验证码筛选或非零偏移量合用。
@@ -108,7 +130,7 @@ curl -H "Authorization: Bearer $QUERY_API_KEY" -H "Content-Type: application/jso
   -d '{"aliases":[1,2],"keyword":"通知","limit":5}' "$BASE_URL/api/v1/query/batch/messages"
 ```
 
-单查验证码成功时返回以下结构。请把验证码保留为字符串，以免丢失开头的零。没有匹配的有效验证码时返回 HTTP 200 和 `{"status":"waiting","code":null}`。
+未授予 `aliasKey` 时，单查验证码成功返回以下结构。请把验证码保留为字符串，以免丢失开头的零。没有匹配的有效验证码时返回 HTTP 200 和 `{"status":"waiting","code":null}`。
 
 ```json
 {"status":"received","code":"012345","receivedAt":"2026-12-21T03:00:00Z","expiresAt":"2026-12-21T03:10:00Z"}
