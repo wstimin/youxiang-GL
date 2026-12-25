@@ -2,6 +2,7 @@
 
 const scopeNames = {aliases:'指定子邮箱',accounts:'指定母邮箱',all:'全部邮箱'};
 const permissionHelp = {
+  aliasKey:'允许单条或批量获取 cv_ 密钥，可直接在前台查看邮件和验证码',
   address:'获取授权子邮箱的地址和编号',code:'获取有效的邮件验证码',list:'查看发件人、主题和收件时间',body:'读取邮件内容与摘要，配合列表可全文检索',
   create:'登记已有子邮箱地址',label:'更新子邮箱的说明',toggle:'更改子邮箱可用状态',delete:'移除子邮箱记录',import:'一次添加多个子邮箱',
   accountStatus:'更改母邮箱可用状态',accountCreate:'登记预授权的母邮箱',accountImport:'批量登记预授权的母邮箱',
@@ -64,6 +65,7 @@ function grantReview(kind, data, payload, original, links, expiration) {
   return `<dl class="grant-facts">${facts.map(([k,v])=>'<dt>'+k+'</dt><dd>'+escapeHtml(v)+'</dd>').join('')}</dl>
     ${changes(original?'查看新增邮箱':'查看授权邮箱',additions)}${changes('查看移除邮箱',removals)}
     ${scopeType!=='aliases'?'<p class="muted">'+scopeHints[scopeType]+'</p>':''}
+    ${permissions.includes('aliasKey') ? '<p class="grant-warning">平台可获取范围内的子邮箱密钥，直接在前台查看邮件与验证码。撤销 API 授权不会作废已获取的密钥。如需收回，请先撤销授权，再重置对应子邮箱密钥。</p>' : ''}
     ${duplicates ? '<p class="grant-warning">有 '+duplicates+' 个'+units+'已授权给其他有效密钥，确认后将保留多份授权。</p>':''}
     ${original ? '<p class="muted">本次修改保留原密钥。保存后，后续请求按新权限校验。</p>':''}`;
 }

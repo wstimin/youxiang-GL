@@ -4,7 +4,7 @@ const {pool, transaction, audit, extractClientIp, digest, randomToken, normalize
 const {expiryDate} = require('../public/expiry');
 
 const grants = {
-  query: ['address','code','list','body'],
+  query: ['address','code','list','body','aliasKey'],
   manage: ['list','create','label','toggle','delete','import','accountStatus','accountCreate','accountImport','accountEdit','accountDelete']
 };
 const error = (message,status=400) => ({status,body:{error:message}});

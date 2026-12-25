@@ -1,11 +1,13 @@
 'use strict';
 
 const integrationLabels = {
-  query: ['查询 API','选择邮箱范围，分别授权邮箱地址、验证码、邮件列表和正文。','创建查询密钥','查询密钥','只需取码时仅勾选「读取验证码」。邮件主题和正文原文可能含验证码，请按需授权。'],
+  query: ['查询 API','按邮箱范围分别授权地址、验证码、邮件列表、正文和子邮箱查询密钥。','创建查询密钥','查询密钥','仅取码时勾选「读取验证码」即可。子邮箱查询密钥可用于前台查看邮件，请仅授权给可信平台。'],
   manage: ['管理 API','为外部系统单独分配邮箱管理权限，不允许读取邮件正文。','创建管理密钥','管理密钥','管理密钥按母邮箱授权，操作范围包含其下所有子邮箱。不会返回授权密码或查询密钥。'],
   provider: ['第三方 API 接入','通过自定义 API、固定接口或 Microsoft Graph 同步收件记录。','自定义 API','接入来源','断开来源会停止后续同步，已收邮件仍按原保留期处理。']
 };
-const permissionNames = { address:'读取邮箱地址', code:'读取验证码', batch_code:'批量查询验证码', batch_list:'批量查询邮件', list:'读取列表', body:'读取正文', create:'创建子邮箱', label:'修改备注', toggle:'启停子邮箱', delete:'删除子邮箱', import:'批量导入子邮箱', accountStatus:'启停母邮箱', accountCreate:'新增母邮箱', accountImport:'导入母邮箱', accountEdit:'母邮箱备注', accountDelete:'删除空母邮箱' };
+const permissionNames = { address:'读取邮箱地址', code:'读取验证码', batch_code:'批量查询验证码', batch_list:'批量查询邮件', list:'读取列表', body:'读取正文',
+  aliasKey:'获取子邮箱查询密钥', batch_aliasKey:'批量获取子邮箱查询密钥',
+  create:'创建子邮箱', label:'修改备注', toggle:'启停子邮箱', delete:'删除子邮箱', import:'批量导入子邮箱', accountStatus:'启停母邮箱', accountCreate:'新增母邮箱', accountImport:'导入母邮箱', accountEdit:'母邮箱备注', accountDelete:'删除空母邮箱' };
 const apiHelp = {
   query:`子邮箱可填编号或完整地址。放在 URL 中的地址需编码，例如 alias%40example.com。
 指定子邮箱只授权选中的绑定，改绑后需要重新授权。指定母邮箱和全部邮箱会自动包含范围内新增或转入的子邮箱。
@@ -14,6 +16,15 @@ const apiHelp = {
 GET /api/v1/query/aliases?limit=50&offset=0
 仅返回有效子邮箱的 id 和 address。将 nextOffset 作为下一页 offset，为 null 时结束。
 读取邮箱地址和读取验证码独立授权，获取两者时可在同一把查询密钥上同时勾选。
+
+获取子邮箱查询密钥（独立权限 aliasKey，默认关闭）
+GET /api/v1/query/aliases/{子邮箱}/key
+POST /api/v1/query/batch/keys
+{"aliases":["alias@example.com","orders@example.com"]}
+单条返回 {"alias":"alias@example.com","status":"ready","queryKey":"cv_…"}。批量按输入顺序返回 items，每次 1 至 50 项。
+alias 为规范化的输入地址或编号。仅在 ready 时合并 queryKey 到平台的对应记录，不要拼入链接。
+越权整批返回 403。停用、过期或改绑失效为 invalid（单查 404），密钥无法恢复为 unavailable（单查 409）。
+取密钥不会标记导出或分发。撤销 API 授权后，已获取的子邮箱密钥仍可在前台使用。如需作废，请重置子邮箱密钥。
 
 读取验证码
 GET /api/v1/query/aliases/{子邮箱}/code
@@ -33,7 +44,7 @@ GET /api/v1/query/aliases/{子邮箱}/messages/{邮件编号}
 POST /api/v1/query/batch/codes
 POST /api/v1/query/batch/messages
 {"aliases":[1,"alias@example.com"],"sender":"example.com","keyword":"通知"}
-单个和批量查询均可用 sender 和 keyword 筛选，详情除外。批量邮件默认每个邮箱 20 条，可用 limit 调整。
+验证码和邮件列表均可用 sender 和 keyword 筛选。批量邮件默认每个邮箱 20 条，可用 limit 调整。
 
 调用示例（请先设置环境变量 QUERY_API_KEY）
 curl -H "Authorization: Bearer $QUERY_API_KEY" "${location.origin}/api/v1/query/aliases"
@@ -154,6 +165,7 @@ function openQueryTest() {
         <option value="addresses">邮箱地址列表</option><option value="code">最新有效验证码</option><option value="messages">邮件列表</option>
         <option value="body">邮件正文</option><option value="batch/codes">批量验证码</option>
         <option value="batch/messages">批量邮件</option>
+        <option value="key">子邮箱查询密钥</option><option value="batch/keys">批量子邮箱查询密钥</option>
       </select></label>
       <label class="field"><span>子邮箱地址或编号</span><input required name="aliases" placeholder="输入子邮箱地址或编号"></label>
       <label class="field">邮件编号<input name="message" inputmode="numeric" pattern="[1-9][0-9]{0,17}" required></label>
@@ -168,6 +180,7 @@ function openQueryTest() {
       </select></label>
       <label class="field">翻页游标<input name="cursor" placeholder="可选，填入 nextCursor"></label>
     </div>
+    <small class="muted" data-key-hint hidden>测试结果仅显示密钥末六位。正式接口返回完整密钥。</small>
     <button class="btn btn-primary">发送请求</button>
     <pre role="status" class="api-help" hidden></pre>
   </form>`);
@@ -189,11 +202,13 @@ function openQueryTest() {
     const list = operation.endsWith('messages');
     fields.aliases.previousElementSibling.textContent = batch ? '子邮箱地址或编号（逗号分隔）' : '子邮箱地址或编号';
     const addresses = operation === 'addresses';
+    const keys = operation === 'key' || operation === 'batch/keys';
+    form.querySelector('[data-key-hint]').hidden = !keys;
     toggle('aliases', !addresses);
     toggle('offset', addresses);
     toggle('message', operation === 'body');
-    toggle('sender', !addresses && operation !== 'body');
-    toggle('keyword', !addresses && operation !== 'body');
+    toggle('sender', !addresses && !keys && operation !== 'body');
+    toggle('keyword', !addresses && !keys && operation !== 'body');
     toggle('limit', list || addresses);
     toggle('filter', list);
     toggle('cursor', list);
@@ -239,7 +254,8 @@ function openQueryTest() {
     try {
       const response = await fetch(path,init);
       const result = await response.json();
-      if (!pending.signal.aborted && form.isConnected) display('HTTP ' + response.status + '\n' + JSON.stringify(result,null,2));
+      const maskKey = (name,value) => name === 'queryKey' && value ? 'cv_…' + value.slice(-6) : value;
+      if (!pending.signal.aborted && form.isConnected) display('HTTP ' + response.status + '\n' + JSON.stringify(result,maskKey,2));
     } catch {
       if (!pending.signal.aborted && form.isConnected) display('请求失败，请检查网络及服务状态');
     } finally {

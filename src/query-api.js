@@ -1,6 +1,6 @@
 'use strict';
 
-const { pool, decrypt, normalizeEmail, validEmail } = require('./lib');
+const { pool, decrypt, digest, normalizeEmail, validEmail } = require('./lib');
 const { settings } = require('./operations');
 const { searchBody, parsePublicCursor, makePublicCursor } = require('./search');
 
@@ -38,17 +38,56 @@ async function listAddresses(req, key) {
   return [200,{items:rows.slice(0,limit),nextOffset:rows.length > limit ? offset+limit : null}];
 }
 
-async function resolveAliases(refs, key) {
+function requestRefs(req,batch) {
+  const values = batch ? req.body?.aliases : [req.params.alias];
+  if (!Array.isArray(values) || !values.length || values.length > 50) return invalid('每次请指定 1 至 50 个子邮箱');
+  const refs = values.map(mailboxRef);
+  if (refs.includes('')) return invalid('请使用子邮箱编号或完整地址');
+  return [200,refs];
+}
+
+async function resolveAliases(refs, key, includeKeys = false) {
+  const params = [...scopeArgs(key), refs.filter(ref => idPattern.test(ref)), refs];
+  // Only the dedicated key endpoints read secrets. Check the grant revision and
+  // the mailbox binding in the same snapshot as the encrypted key.
+  const secrets = includeKeys ? `, CASE WHEN ${readable} THEN a.token_encrypted END AS encrypted,
+    CASE WHEN ${readable} THEN a.token_digest END AS expected_digest` : '';
+  const currentGrant = includeKeys ? `AND EXISTS (
+    SELECT 1 FROM api_keys k JOIN api_modules m ON m.kind=k.kind
+    WHERE k.id=$6 AND k.revision=$7 AND k.kind='query' AND 'aliasKey'=ANY(k.permissions)
+      AND m.enabled AND NOT k.paused AND (k.expires_at IS NULL OR k.expires_at>NOW()))` : '';
+  if (includeKeys) params.push(key.id,key.revision);
   const { rows } = await pool.query(
-    `SELECT a.id, a.address, a.key_version, (${readable}) AS active FROM aliases a
-     WHERE ${inScope} AND (a.id=ANY($4::bigint[]) OR a.address=ANY($5::text[]))`,
-    [...scopeArgs(key), refs.filter(ref => idPattern.test(ref)), refs]);
+    `SELECT a.id, a.address, a.key_version, (${readable}) AS active ${secrets} FROM aliases a
+     WHERE ${inScope} AND (a.id=ANY($4::bigint[]) OR a.address=ANY($5::text[])) ${currentGrant}`, params);
   const map = new Map();
   for (const row of rows) {
     map.set(String(row.id), row);
     map.set(normalizeEmail(row.address), row);
   }
   return refs.map(ref => map.get(ref));
+}
+
+async function readAliasKeys(req,key,batch) {
+  const [status,refs] = requestRefs(req,batch);
+  if (status !== 200) return [status,refs];
+  const aliases = await resolveAliases(refs,key,true);
+  if (aliases.some(alias => !alias)) return denied;
+  const items = aliases.map((row,index) => {
+    const alias = refs[index];
+    if (!row.active) return {alias,status:'invalid',queryKey:null};
+    try {
+      const queryKey = decrypt(row.encrypted);
+      if (queryKey && digest(queryKey) === row.expected_digest) return {alias,status:'ready',queryKey};
+    } catch {
+      // Legacy or damaged records must never disclose a different key.
+    }
+    return {alias,status:'unavailable',queryKey:null};
+  });
+  if (batch) return [200,{items}];
+  if (!aliases[0].active) return missing;
+  if (!items[0].queryKey) return [409,{error:'子邮箱查询密钥不可恢复，请联系管理员'}];
+  return [200,items[0]];
 }
 
 async function readBody(req,key) {
@@ -86,10 +125,8 @@ function latestCode(row) {
 
 async function readMail(req, key, {batch, codes}) {
   const input = batch ? req.body : req.query;
-  const values = batch ? input?.aliases : [req.params.alias];
-  if (!Array.isArray(values) || !values.length || values.length > 50) return invalid('每次请指定 1 至 50 个子邮箱');
-  const refs = values.map(mailboxRef);
-  if (refs.includes('')) return invalid('请使用子邮箱编号或完整地址');
+  const [status,refs] = requestRefs(req,batch);
+  if (status !== 200) return [status,refs];
   const { sender = '', keyword = '', fullText = false } = input;
   if ([sender,keyword].some(s => typeof s !== 'string' || s.length > 120)) return invalid('发件人和关键词最长各 120 个字符');
   if (![true,false,'true','false'].includes(fullText)) return invalid('fullText 应为 true 或 false');
@@ -163,6 +200,8 @@ function registerQueryApi(app, authorize) {
   const query = (permission,batch=false) => authorize('query',permission,
     (req,key) => readMail(req,key,{batch,codes:permission==='code'}), batch ? 'batch_' + permission : permission);
   app.get(base + '/aliases', authorize('query','address',listAddresses));
+  app.get(alias + '/key', authorize('query','aliasKey',(req,key) => readAliasKeys(req,key,false)));
+  app.post(base + '/batch/keys', authorize('query','aliasKey',(req,key) => readAliasKeys(req,key,true),'batch_aliasKey'));
   app.get(alias + '/code', query('code'));
   app.get(alias + '/messages', query('list'));
   app.get(alias + '/messages/:id', authorize('query','body',readBody));
