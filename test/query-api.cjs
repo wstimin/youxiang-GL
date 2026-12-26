@@ -369,6 +369,111 @@ module.exports = async ({ t, call, query }) => {
     assert.ok(!('queryKey' in await get(alias.id,'code',grant)));
   });
 
+  await t.test('upgrade creates empty exclusions on existing API keys and preserves their grants',async()=>{
+    const {initDatabase} = require('../src/lib');
+    const current = await scoped('aliases',[first,second]);
+    const before = await addresses(current);
+    await query('ALTER TABLE api_keys DROP COLUMN exclusions');
+    await initDatabase();
+    assert.deepEqual(await addresses(current),before);
+    assert.ok((await call(admin)).keys.every(k=>!Object.keys(k.exclusions).length && k.excluded_count===0));
+  });
+
+  await t.test('per-key exclusions filter before pagination, cover all queries and follow mailbox changes',async()=>{
+    const {createAlias} = require('../src/mailboxes');
+    const account = async name => (await query("INSERT INTO mail_accounts(email,app_password_encrypted) VALUES ($1,'fixture') RETURNING id",[name+'@example.test'])).rows[0].id;
+    const owner = await account('included');
+    const blocked = await account('excluded');
+    const make = (n,label,account=owner) => createAlias({query},account,'rule-'+n+'@example.test',label);
+    const a=await make(1,'VIP');
+    const b=await make(2,'VIP future');
+    const c=await make(3,'苹果自用01');
+    const d=await make(4,'other');
+    const e=await make(5,'other');
+    const f=await make(6,'other',blocked);
+    const g=await make(7,'Other');
+    const h=await make(8,'_100%');
+    const i=await make(9,'A1001');
+    const mark=(row,sent)=>call('admin/aliases/distribution',{items:[{id:Number(row.alias.id),version:1}],distributed:sent});
+    await mark(e,true);
+    await mark(c,true);
+    const mid = await insert(a.alias.id,801,'386123','source@example.test',1,10,owner);
+    const config={name:'excluded-test',scopeType:'accounts',scope:[owner,blocked],days:3,
+      permissions:['address','code','body','list','aliasKey']};
+    const rules={aliases:[d.alias.id],accounts:[blocked],exact:[' vip '],contains:['自用','_100%'],distribution:'distributed'};
+    const issueRules=async (config,exclusions)=> (await call(admin,{...config,exclusions},'POST',201)).token;
+    const key=await issueRules(config,rules);
+    const another=await issueRules({...config,name:'unrestricted'},{});
+    const lookup=async()=> (await call(admin)).keys.find(k=>k.name===config.name);
+    const record=await lookup();
+    const path=admin+'/'+record.id;
+    const listIds=async key=>(await addresses(key)).items.map(x=>String(x.id));
+    assert.equal(record.excluded_count,6);
+    assert.deepEqual(record.exclusions.exact,['vip']);
+    assert.deepEqual(await listIds(key),[b,g,i].map(x=>String(x.alias.id)));
+    assert.equal((await addresses(key,'?offset=1&limit=1')).items[0].address,g.alias.address);
+    assert.equal((await addresses(key,'?offset=2&limit=1')).nextOffset,null);
+    assert.equal((await get(a.alias.id,'code',another)).code,'386123');
+    assert.equal((await get(a.alias.id,'key',another)).queryKey,a.token);
+    for (const ref of [a.alias.id,a.alias.address]) {
+      for (const op of ['code','key','messages','messages?keyword=hidden&fullText=true','messages/'+mid]) {
+        const denied=await get(ref,op,key,403);
+        assert.deepEqual(Object.keys(denied),['error']);
+      }
+    }
+    for (const op of ['codes','keys','messages']) {
+      assert.deepEqual(Object.keys(await batch(op,[b.alias.id,c.alias.address],key,403)),['error']);
+    }
+    for (const row of [d,e,f,h]) await get(row.alias.id,'key',key,403);
+    const future=await make(10,'future自用');
+    const parentFuture=await make(11,'other',blocked);
+    await get(future.alias.id,'messages',key,403);
+    await get(parentFuture.alias.id,'code',key,403);
+    await query("UPDATE aliases SET label='open' WHERE id=$1",[a.alias.id]);
+    assert.equal((await get(a.alias.id,'messages/'+mid,key)).queryKey,a.token);
+    await mark(e,false);
+    assert.equal((await get(e.alias.id,'key',key)).queryKey,e.token);
+    await get(c.alias.id,'code',key,403);
+    await mark(b,true);
+    await get(b.alias.id,'key',key,403);
+    await call(path,{...config,revision:record.revision},'PATCH');
+    assert.deepEqual((await lookup()).exclusions,record.exclusions);
+    await call(path,{...config,exclusions:{},revision:record.revision},'PATCH',409);
+    await call(path,{...config,exclusions:{distribution:'undistributed'}},'PATCH');
+    assert.deepEqual(await listIds(key),[b,c].map(x=>String(x.alias.id)));
+    await call(path,{...config,exclusions:{}},'PATCH');
+    assert.deepEqual(await listIds(key),await listIds(another));
+    const fixed=await issueRules({...config,name:'fixed',scopeType:'aliases',scope:[c.alias.id,d.alias.id]},rules);
+    assert.deepEqual(await listIds(fixed),[]);
+    const global=await issueRules({...config,name:'global',scopeType:'all',scope:[]},rules);
+    await get(d.alias.id,'code',global,403);
+    await get(future.alias.address,'messages',global,403);
+    await get(parentFuture.alias.id,'key',global,403);
+    await get(g.alias.id,'key',global);
+    const noKeys=await issueRules({...config,permissions:['list'],name:'no-key'},rules);
+    await get(c.alias.id,'messages',noKeys,403);
+    await get(g.alias.id,'messages',noKeys);
+    const {pool} = require('../src/lib');
+    const original = pool.query;
+    try {
+      pool.query = async (sql,params)=>{
+        const result = await original(sql,params);
+        if (sql.includes('AS active FROM aliases a')) {
+          await original("UPDATE aliases SET label='自用' WHERE id=$1",[g.alias.id]);
+        }
+        return result;
+      };
+      await get(g.alias.id,'messages',noKeys,403);
+    } finally {
+      pool.query = original;
+    }
+    for (const invalid of [null,[],{typo:1},{contains:[' ']},{exact:['x'.repeat(81)]},
+      {distribution:'all'},{accounts:[9999999]},{aliases:[-2]},{aliases:[{}]}]) {
+      await call(admin,{...config,exclusions:invalid},'POST',400);
+    }
+    await call('admin/integrations/manage',{...config,permissions:['list'],exclusions:rules},'POST',400);
+  });
+
   await t.test('expired messages and disabled query modules also block valid code grants',async()=>{
     await query("UPDATE mail_messages SET mail_expires_at=now()-interval '1 second' WHERE alias_id=$1",[second]);
     assert.deepEqual(await get(second,'code',codes),{status:'waiting',code:null});

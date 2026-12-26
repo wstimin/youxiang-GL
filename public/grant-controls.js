@@ -79,8 +79,24 @@ async function loadGrantDirectory(data) {
   return aliases;
 }
 
-// Index grants once. Matching a row then only looks at its ID, parent and the global grants.
+function exclusionMatcher(rules={}) {
+  const aliases = new Set(rules.aliases);
+  const accounts = new Set(rules.accounts);
+  const exact = new Set(rules.exact);
+  return item => {
+    const label = (item.label || '').trim().toLowerCase();
+    if (aliases.has(String(item.id))) return '指定子邮箱';
+    if (accounts.has(String(item.parent))) return '所属母邮箱';
+    if (exact.has(label)) return '备注精确匹配';
+    if (rules.contains?.some(term=>label.includes(term))) return '备注包含关键词';
+    if (rules.distribution === (item.distributed?'distributed':'undistributed')) return item.distributed?'已分发':'未分发';
+    return '';
+  };
+}
+
+// Index grants once. Matching a row only checks its ID, parent and global grants.
 function grantIndex(keys, aliases) {
+  const exclusions = new Map(keys.map(k=>[k,exclusionMatcher(k.exclusions)]));
   const groups = {aliases:new Map(),accounts:new Map()};
   const global = [];
   for (const key of keys) {
@@ -97,17 +113,18 @@ function grantIndex(keys, aliases) {
     if (!direct) continue;
     const parent = String(alias.parent);
     if (!inherited.has(parent)) inherited.set(parent,new Set());
-    for (const key of direct) inherited.get(parent).add(key);
+    for (const key of direct) if (!exclusions.get(key)(alias)) inherited.get(parent).add(key);
   }
   function links(item) {
     const id = String(item.id);
     const own = item.parent ? groups.aliases.get(id) : inherited.get(id);
-    return [...global,...(groups.accounts.get(String(item.parent || id)) || []),...(own || [])];
+    const candidates = [...global,...(groups.accounts.get(String(item.parent || id)) || []),...(own || [])];
+    return candidates.filter(k=>item.parent ? !exclusions.get(k)(item) : !k.exclusions?.accounts?.includes(id));
   }
   return links;
 }
 
-function mailboxPicker(host, items, {accounts=[], initial=[], links, limit=500}={}) {
+function mailboxPicker(host, items, {accounts=[], initial=[], links, limit=500, onChange}={}) {
   const ids = new Set(initial.map(String));
   const rows = items.map(item => {
     const keys = links ? links(item) : [];
@@ -173,6 +190,7 @@ function mailboxPicker(host, items, {accounts=[], initial=[], links, limit=500}=
     if(target.matches('[data-item]')) {
       if (target.checked && ids.size>=limit) {target.checked=false;return limitWarning();}
       if (target.checked) ids.add(target.value); else ids.delete(target.value);
+      onChange?.();
       if (!only.checked) return updateCount();
     } else if (!target.matches('select,[data-only]')) return;
     filter();
@@ -196,7 +214,7 @@ function mailboxPicker(host, items, {accounts=[], initial=[], links, limit=500}=
       const addresses=new Set(find('textarea').value.toLowerCase().split(/[\s,，;；]+/).filter(Boolean));
       const before=addresses.size;
       for(const row of rows) if(addresses.delete(row.item.name.toLowerCase())) next.add(row.id);
-      note.textContent='匹配 '+(before-addresses.size)+' 个，未匹配 '+addresses.size+' 个';
+      note.textContent='匹配 '+(before-addresses.size)+' 个，未匹配 '+addresses.size+' 个'+(addresses.size?'（'+[...addresses].slice(0,5).join('、')+(addresses.size>5?'…':'')+'）':'');
       if(next.size<=limit && !addresses.size) {find('textarea').value='';find('.paste-area').hidden=true;}
     } else if(action==='clear') {next.clear();only.checked=false;}
     else for(const row of matches) {
@@ -206,6 +224,7 @@ function mailboxPicker(host, items, {accounts=[], initial=[], links, limit=500}=
     if(next.size>limit) return limitWarning();
     ids.clear();
     next.forEach(id=>ids.add(id));
+    onChange?.();
     filter();
   };
   draw();

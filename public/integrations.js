@@ -10,6 +10,7 @@ const permissionNames = { address:'读取邮箱地址', code:'读取验证码', 
   create:'创建子邮箱', label:'修改备注', toggle:'启停子邮箱', delete:'删除子邮箱', import:'批量导入子邮箱', accountStatus:'启停母邮箱', accountCreate:'新增母邮箱', accountImport:'导入母邮箱', accountEdit:'母邮箱备注', accountDelete:'删除空母邮箱' };
 const apiHelp = {
   query:`子邮箱可填编号或完整地址。放在 URL 中的地址需编码，例如 alias%40example.com。
+后台可按子邮箱备注、指定子邮箱、母邮箱或分发状态排除，支持批量粘贴匹配。任意规则命中即排除，列表自动跳过，直接查询或批量包含排除项时返回 403。
 指定子邮箱只授权选中的绑定，改绑后需要重新授权。指定母邮箱和全部邮箱会自动包含范围内新增或转入的子邮箱。
 
 读取邮箱地址
@@ -93,9 +94,9 @@ async function startMicrosoft(email,kind) {
 }
 
 const scopeHints = {
-  aliases: '只包含选中的子邮箱，改绑后需重新授权。',
-  accounts: '包含所选母邮箱下现有和今后新增的子邮箱，转出后自动移除。',
-  all: '此密钥可访问系统内所有母邮箱下现有和今后新增的子邮箱，请谨慎授权。'
+  aliases: '选中的子邮箱扣除排除项后生效，改绑后需重新授权。',
+  accounts: '所选母邮箱的现有和新增子邮箱按排除规则过滤，转出后自动移除。',
+  all: '所有现有和今后新增的子邮箱都在范围内，排除规则优先。'
 };
 
 function editSource(data) {
@@ -145,7 +146,7 @@ function showKeyList(section,kind,data) {
         const count=k.scope_type==='all'?total:k.scope_type==='aliases'?k.scope.length:k.scope.reduce((n,id)=>n+(counts.get(String(id)) || 0),0);
         const tone=status==='即将到期'?'soon':status==='模块关闭'?'none':apiKeyState(k);
         return `<tr><td><strong>${escapeHtml(k.name)}</strong><small>•••• ${escapeHtml(k.hint)}</small></td>
-          <td>${scopeNames[k.scope_type]}<small>${k.scope_type==='accounts'?k.scope.length+' 个母邮箱 · ':''}${count} 个子邮箱</small></td>
+          <td>${scopeNames[k.scope_type]}<small>${k.scope_type==='accounts'?k.scope.length+' 个母邮箱 · ':''}${count-k.excluded_count} 个子邮箱${Object.keys(k.exclusions).length?' · 已排除 '+k.excluded_count:''}</small></td>
           <td>${k.permissions.map(p=>permissionNames[p]).join('、')}</td>
           <td>${k.calls} 次<small>${formatDate(k.last_used_at)}</small></td>
           <td>${expiryLabel(k.expires_at)}</td>

@@ -13,12 +13,57 @@ const notFound = () => error('密钥不存在',404);
 const newToken = kind => (kind === 'query' ? 'qry_' : 'mgt_') + randomToken(32);
 const different = (before,after) => before.length !== after.length || before.some(v => !after.includes(v));
 
+// Apply the same rule union in the admin count and every external query.
+// IDs are JSON strings so PostgreSQL can test membership with the ? operator.
+const excluded = `(k.exclusions <> '{}'::jsonb AND COALESCE(
+    (k.exclusions->'aliases') ? a.id::text
+    OR (k.exclusions->'accounts') ? a.mail_account_id::text
+    OR (k.exclusions->'exact') ? lower(btrim(a.label))
+    OR k.exclusions->>'distribution' = CASE WHEN a.distributed_at IS NULL THEN 'undistributed' ELSE 'distributed' END
+    OR EXISTS (SELECT 1 FROM jsonb_array_elements_text(k.exclusions->'contains') AS words(term)
+      WHERE strpos(lower(a.label),words.term)>0), FALSE))`;
+
+async function normalizeExclusions(db, rules, prior) {
+  if (!rules || typeof rules!=='object' || Array.isArray(rules) ||
+      Object.keys(rules).some(k=>!['aliases','accounts','exact','contains','distribution'].includes(k))) return null;
+  const result = {};
+  if (rules.distribution !== undefined) {
+    if (!['distributed','undistributed'].includes(rules.distribution)) return null;
+    result.distribution = rules.distribution;
+  }
+  for (const name of ['exact','contains']) {
+    const words = rules[name] === undefined ? [] : rules[name];
+    if (!Array.isArray(words) || words.length>100 ||
+        words.some(w=>typeof w!=='string' || !w.trim() || w.trim().length>80 || w.includes('\0'))) return null;
+    if (words.length) result[name] = [...new Set(words.map(w=>w.trim().toLowerCase()))].sort();
+  }
+  for (const [name,table] of [['aliases','aliases'],['accounts','mail_accounts']]) {
+    const ids = rules[name] === undefined ? [] : rules[name];
+    if (!Array.isArray(ids) || ids.length>500 ||
+        ids.some(id=>!['string','number'].includes(typeof id) || !/^[1-9]\d*$/.test(String(id)) || !Number.isSafeInteger(Number(id)))) return null;
+    if (!ids.length) continue;
+    const unique = [...new Set(ids.map(String))].sort();
+    const existing = new Set(prior?.[name]);
+    const added = unique.filter(id=>!existing.has(id));
+    if (added.length && (await db.query(`SELECT id FROM ${table} WHERE id=ANY($1::bigint[]) FOR SHARE`,[added])).rowCount!==added.length) return null;
+    result[name] = unique;
+  }
+  return result;
+}
+
 async function readKeys(kind) {
   const {rows} = await pool.query(`WITH usage AS (
       SELECT target, count(*)::int AS calls FROM audit_logs
       WHERE actor='api:'||$1 AND created_at>=CURRENT_DATE GROUP BY target
     )
     SELECT k.id,k.name,k.hint,k.scope_type,k.permissions,k.allowed_emails,k.paused,k.revision,
+      k.exclusions,
+      CASE WHEN k.exclusions='{}'::jsonb THEN 0 ELSE (
+        SELECT count(*)::int FROM aliases a WHERE ${excluded} AND (
+          k.scope_type='all' OR (k.scope_type='accounts' AND a.mail_account_id=ANY(k.scope))
+          OR (k.scope_type='aliases' AND a.id=ANY(k.scope) AND
+            (a.bound_since IS NULL OR a.bound_since<=COALESCE(k.scope_since,k.created_at))))
+      ) END AS excluded_count,
       k.expires_at,k.last_used_at,COALESCE(u.calls,0) AS calls,
       CASE WHEN k.scope_type='aliases' THEN ARRAY(
         SELECT a.id FROM aliases a WHERE a.id=ANY(k.scope)
@@ -70,7 +115,11 @@ async function configuration(db,kind,body,current) {
     const selected = await db.query('SELECT id FROM mail_accounts WHERE id=ANY($1::bigint[]) FOR SHARE',[scope]);
     if (selected.rowCount!==scope.length) return error('授权对象不存在，请刷新后重选');
   }
-  return {type,name,scope,allowed,permissions,expires,scopeChanged};
+  if (kind!=='query' && body.exclusions!==undefined) return error('只有查询 API 支持排除规则');
+  const prior = current?.exclusions || {};
+  const exclusions = body.exclusions===undefined ? prior : await normalizeExclusions(db,body.exclusions,prior);
+  if (!exclusions) return error('排除规则无效，请检查备注、分发状态和邮箱选择');
+  return {type,name,scope,allowed,permissions,expires,scopeChanged,exclusions};
 }
 
 function describe(before,after) {
@@ -82,6 +131,8 @@ function describe(before,after) {
     const removed = before.scope.length - (after.scope.length-added);
     parts.push(`范围 ${before.scope_type} → ${after.type}，新增 ${added}，移除 ${removed}`);
   }
+  const fields = new Set([...Object.keys(before.exclusions),...Object.keys(after.exclusions)]);
+  if ([...fields].some(k=>JSON.stringify(before.exclusions[k])!==JSON.stringify(after.exclusions[k]))) parts.push('排除规则已更新');
   if (different(before.permissions,after.permissions)) parts.push('权限 '+before.permissions.join('/')+' → '+after.permissions.join('/'));
   if (different(before.allowed_emails,after.allowed)) parts.push('预授权地址已修改');
   if (String(before.expires_at)!==String(after.expires)) parts.push('有效期至 '+(after.expires?.toISOString() || '永久'));
@@ -96,7 +147,7 @@ function registerKeyRoutes(app, adminApi, admin) {
     if (req.params.kind!=='query') return res.sendStatus(404);
     const after = Number(req.query.after || 0);
     if (!Number.isSafeInteger(after) || after<0) return res.status(400).json({error:'分页参数无效'});
-    const {rows} = await pool.query(`SELECT id,address AS name,label,mail_account_id AS parent,bound_since::text AS binding
+    const {rows} = await pool.query(`SELECT id,address AS name,label,mail_account_id AS parent,(distributed_at IS NOT NULL) AS distributed,bound_since::text AS binding
       FROM aliases WHERE id>$1 ORDER BY id LIMIT 501`,[after]);
     res.json({items:rows.slice(0,500),next:rows.length>500 ? rows[499].id : null});
   }));
@@ -108,9 +159,9 @@ function registerKeyRoutes(app, adminApi, admin) {
       if (config.status) return config;
       const {name,scope,permissions,expires,allowed,type} = config;
       const token = newToken(kind);
-      const key = await db.query(`INSERT INTO api_keys(kind,name,token_digest,hint,scope,permissions,expires_at,allowed_emails,scope_type)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id`,[kind,name,digest(token),token.slice(-5),scope,permissions,expires,allowed,type]);
-      await record(req,'created',key.rows[0].id,`${type} · ${scope.length} · ${permissions.join('/')} · ${expires?.toISOString() || '永久'}`,db);
+      const key = await db.query(`INSERT INTO api_keys(kind,name,token_digest,hint,scope,permissions,expires_at,allowed_emails,scope_type,exclusions)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id`,[kind,name,digest(token),token.slice(-5),scope,permissions,expires,allowed,type,JSON.stringify(config.exclusions)]);
+      await record(req,'created',key.rows[0].id,`${type} · ${scope.length}${Object.keys(config.exclusions).length?' · 已设排除规则':''} · ${permissions.join('/')} · ${expires?.toISOString() || '永久'}`,db);
       return {status:201,body:{token}};
     });
     res.status(result.status).json(result.body);
@@ -122,7 +173,7 @@ function registerKeyRoutes(app, adminApi, admin) {
     const body = req.body || {};
     const action = req.method==='DELETE' ? 'revoked' : body.action ?? 'edit';
     const result = await transaction(async db=>{
-      const {rows:[key]} = await db.query(`SELECT id,name,scope,scope_type,permissions,allowed_emails,
+      const {rows:[key]} = await db.query(`SELECT id,name,scope,scope_type,permissions,allowed_emails,exclusions,
         expires_at,paused,revision,COALESCE(scope_since,created_at)::text AS since
         FROM api_keys WHERE kind=$1 AND id=$2 FOR UPDATE`,[kind,id]);
       if (!key) return notFound();
@@ -136,8 +187,8 @@ function registerKeyRoutes(app, adminApi, admin) {
         if (config.status) return config;
         const {name,type,scope,permissions,allowed,expires,scopeChanged} = config;
         await db.query(`UPDATE api_keys SET name=$2,scope_type=$3,scope=$4,permissions=$5,allowed_emails=$6,
-          expires_at=$7,scope_since=CASE WHEN $8 THEN NOW() ELSE scope_since END,revision=revision+1 WHERE id=$1`,
-          [id,name,type,scope,permissions,allowed,expires,scopeChanged]);
+          expires_at=$7,exclusions=$9,scope_since=CASE WHEN $8 THEN NOW() ELSE scope_since END,revision=revision+1 WHERE id=$1`,
+          [id,name,type,scope,permissions,allowed,expires,scopeChanged,JSON.stringify(config.exclusions)]);
         detail = describe(key,config);
       } else if (action==='renew') {
         const expires = termFor(body,key);
@@ -160,4 +211,4 @@ function registerKeyRoutes(app, adminApi, admin) {
   app.delete(admin+'/:id',...adminApi(changeKey));
 }
 
-module.exports = {registerKeyRoutes,readKeys,grants};
+module.exports = {registerKeyRoutes,readKeys,grants,excluded};

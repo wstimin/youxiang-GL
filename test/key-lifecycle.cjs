@@ -24,7 +24,7 @@ module.exports = async ({t,call,query}) => {
   await t.test('directory and key metadata omit secrets, scope and permission changes use the existing token',async()=>{
     const {items}=await call(admin+'/choices?after='+(a-1));
     assert.deepEqual(items.map(it=>it.name),['x-first@example.test','x-second@example.test']);
-    assert.deepEqual(Object.keys(items[0]).sort(),['binding','id','label','name','parent']);
+    assert.deepEqual(Object.keys(items[0]).sort(),['binding','distributed','id','label','name','parent']);
     await call(admin,{...issue,scopeType:null},'POST',400);
     await call(admin,{...issue,scopeType:'all'},'POST',400);
     await call(admin,{...issue,permissions:['create']},'POST',400);

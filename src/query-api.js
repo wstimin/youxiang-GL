@@ -1,6 +1,7 @@
 'use strict';
 
 const { pool, decrypt, digest, normalizeEmail, validEmail } = require('./lib');
+const { excluded } = require('./api-keys');
 const { settings } = require('./operations');
 const { searchBody, parsePublicCursor, makePublicCursor } = require('./search');
 
@@ -12,6 +13,7 @@ const active = 'a.enabled AND (a.token_expires_at IS NULL OR a.token_expires_at 
 const inScope = `(($1='aliases' AND a.id=ANY($2::bigint[]))
   OR ($1='accounts' AND a.mail_account_id=ANY($2::bigint[])) OR $1='all')`;
 const readable = `${active} AND ($1<>'aliases' OR a.bound_since IS NULL OR a.bound_since <= $3::timestamptz)`;
+const scopeJoin = `JOIN api_keys k ON k.id=$6 AND k.revision=$7 AND k.kind='query'`;
 const scopeArgs = key => [key.scope_type, key.scope, key.created_at];
 
 function mailboxRef(value) {
@@ -33,11 +35,12 @@ async function listAddresses(req, key) {
   const offset = integer(req.query.offset,0,0,1000000);
   if (!limit || offset === null) return invalid('分页参数无效');
   const { rows } = await pool.query(
-    `SELECT a.id,a.address,a.key_version FROM aliases a WHERE ${inScope} AND ${readable}
-     ORDER BY a.id LIMIT $4 OFFSET $5`, [...scopeArgs(key),limit+1,offset]);
+    `SELECT a.id,a.address,a.key_version FROM aliases a ${scopeJoin}
+     WHERE ${inScope} AND ${readable} AND NOT ${excluded}
+     ORDER BY a.id LIMIT $4 OFFSET $5`, [...scopeArgs(key),limit+1,offset,key.id,key.revision]);
   const page = rows.slice(0,limit);
   const items = page.map(({id,address}) => ({id,address}));
-  await attachQueryKeys(key,page,items);
+  if (!await finalizeQuery(key,page,items)) return denied;
   return [200,{items,nextOffset:rows.length > limit ? offset+limit : null}];
 }
 
@@ -51,20 +54,26 @@ function requestRefs(req,batch) {
 
 // One lookup per response, after the mail query. Never attach another binding's
 // key if an alias is reset/rebound or the grant changes while we read mail.
-async function attachQueryKeys(key, aliases, items) {
-  if (!key.permissions.includes('aliasKey') || !aliases.length) return;
+async function finalizeQuery(key, aliases, items) {
+  const withKeys = key.permissions.includes('aliasKey');
+  if ((!withKeys && !key.has_exclusions) || !aliases.length) return true;
   const versions = new Map(aliases.filter(a => a.active !== false).map(a => [a.id,a.key_version]));
   const keys = new Map();
   if (versions.size) {
+    // Recheck dynamic rules after the mail read. An exclusion invalidates the entire batch.
+    const columns = withKeys ? `, CASE WHEN k.revision=$7 AND 'aliasKey'=ANY(k.permissions)
+          AND NOT k.paused AND (k.expires_at IS NULL OR k.expires_at>NOW()) AND m.enabled
+          AND NOT ${excluded} THEN a.token_encrypted END AS token_encrypted, a.token_digest` : '';
+    const params = [...scopeArgs(key),[...versions.keys()],[...versions.values()],key.id];
+    if (withKeys) params.push(key.revision);
     const { rows } = await pool.query(
-      `SELECT a.id, a.token_encrypted, a.token_digest
+      `SELECT a.id, ${excluded} AS blocked ${columns}
        FROM aliases a JOIN unnest($4::bigint[], $5::int[]) AS requested(id,version)
          ON requested.id=a.id AND requested.version=a.key_version
-       WHERE ${inScope} AND ${readable} AND EXISTS (
-         SELECT 1 FROM api_keys k JOIN api_modules m ON m.kind=k.kind
-         WHERE k.id=$6 AND k.revision=$7 AND k.kind='query' AND 'aliasKey'=ANY(k.permissions)
-           AND m.enabled AND NOT k.paused AND (k.expires_at IS NULL OR k.expires_at>NOW()))`,
-      [...scopeArgs(key),[...versions.keys()],[...versions.values()],key.id,key.revision]);
+       JOIN api_keys k ON k.id=$6 AND k.kind='query'
+       JOIN api_modules m ON m.kind=k.kind
+       WHERE ${inScope} AND ${readable}`,params);
+    if (rows.some(row=>row.blocked)) return false;
     for (const row of rows) {
       if (!row.token_encrypted) continue;
       let token;
@@ -73,14 +82,15 @@ async function attachQueryKeys(key, aliases, items) {
       if (token && digest(token) === row.token_digest) keys.set(String(row.id),token);
     }
   }
-  items.forEach((item,index) => { item.queryKey = keys.get(String(aliases[index].id)) ?? null; });
+  if (withKeys) items.forEach((item,index) => { item.queryKey = keys.get(String(aliases[index].id)) ?? null; });
+  return true;
 }
 
 async function resolveAliases(refs, key) {
   const { rows } = await pool.query(
-    `SELECT a.id, a.address, a.key_version, (${readable}) AS active FROM aliases a
-     WHERE ${inScope} AND (a.id=ANY($4::bigint[]) OR a.address=ANY($5::text[]))`,
-    [...scopeArgs(key), refs.filter(ref => idPattern.test(ref)), refs]);
+    `SELECT a.id, a.address, a.key_version, (${readable}) AS active FROM aliases a ${scopeJoin}
+     WHERE ${inScope} AND NOT ${excluded} AND (a.id=ANY($4::bigint[]) OR a.address=ANY($5::text[]))`,
+    [...scopeArgs(key), refs.filter(ref => idPattern.test(ref)), refs,key.id,key.revision]);
   const map = new Map();
   for (const row of rows) {
     map.set(String(row.id), row);
@@ -95,7 +105,7 @@ async function readAliasKeys(req,key,batch) {
   const aliases = await resolveAliases(refs,key);
   if (aliases.some(alias => !alias)) return denied;
   const items = refs.map(alias => ({alias}));
-  await attachQueryKeys(key,aliases,items);
+  if (!await finalizeQuery(key,aliases,items)) return denied;
   items.forEach((item,index) => {
     item.status = !aliases[index].active ? 'invalid' : item.queryKey ? 'ready' : 'unavailable';
   });
@@ -117,7 +127,7 @@ async function readBody(req,key) {
     [alias.id, alias.key_version, req.params.id]);
   if (!rows.length) return missing;
   const result = { id:req.params.id, body:decrypt(rows[0].body_text_encrypted), truncated:rows[0].truncated };
-  await attachQueryKeys(key,[alias],[result]);
+  if (!await finalizeQuery(key,[alias],[result])) return denied;
   return [200,result];
 }
 
@@ -168,7 +178,7 @@ async function readMail(req, key, {batch, codes}) {
       ? await searchBody(aliases[0], keyword.trim(), cursor, limit, Math.min(days,(await settings()).retention), sender.trim())
       : {rows:[]};
     const page = messagePage(result.rows,limit,true,result.scannedThrough);
-    await attachQueryKeys(key,aliases,[page]);
+    if (!await finalizeQuery(key,aliases,[page])) return denied;
     return [200,page];
   }
 
@@ -209,7 +219,7 @@ async function readMail(req, key, {batch, codes}) {
     return { alias:ref, status:messages.length ? 'ready' : 'empty', ...result };
   });
   if (!batch && codes && !aliases[0].active) return missing;
-  await attachQueryKeys(key,aliases,results);
+  if (!await finalizeQuery(key,aliases,results)) return denied;
   return [200, batch ? { items:results } : results[0]];
 }
 

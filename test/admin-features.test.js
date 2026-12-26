@@ -72,13 +72,15 @@ test('mail, alias, and TOTP records have scoped edit routes', () => {
   assert.match(adminHtml, /vendor\/lucide\.js\?v=20260809-7/);
   assert.match(adminHtml, /alias-actions\.js\?v=130-1/);
   assert.match(adminHtml, /admin\.js\?v=130-1/);
-  for (const script of ['expiry','grant-controls','source-editor']) {
+  for (const script of ['expiry','source-editor']) {
     assert.ok(adminHtml.includes('/assets/'+script+'.js?v=121-1'));
   }
   assert.match(adminHtml, /operations\.js\?v=130-1/);
-  assert.match(adminHtml, /admin-design\.css\?v=130-1/);
-  assert.match(adminHtml, /key-editor\.js\?v=132-1/);
-  assert.match(adminHtml, /integrations\.js\?v=132-1/);
+  assert.match(adminHtml, /admin-design\.css\?v=133-1/);
+  assert.match(adminHtml, /grant-controls\.js\?v=133-1/);
+  assert.match(adminHtml, /query-exclusions\.js\?v=133-1/);
+  assert.match(adminHtml, /key-editor\.js\?v=133-1/);
+  assert.match(adminHtml, /integrations\.js\?v=133-1/);
   assert.doesNotMatch(adminHtml, /styles\.css/);
   assert.match(adminHtml, />管理中心</);
   assert.match(adminHtml, /<title>mail管理<\/title>/);

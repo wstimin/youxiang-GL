@@ -80,7 +80,7 @@ function registerIntegrations(app, adminApi) {
         requests=CASE WHEN minute=date_trunc('minute', NOW()) THEN requests+1 ELSE 1 END,
         minute=date_trunc('minute',NOW()) WHERE token_digest=$1 AND kind=$2 AND NOT paused AND (expires_at IS NULL OR expires_at>NOW())
         AND EXISTS(SELECT 1 FROM api_modules WHERE kind=$2 AND enabled)
-        RETURNING id,scope,scope_type,permissions,requests,COALESCE(scope_since,created_at)::text AS created_at,allowed_emails,revision`, [digest(token), kind]);
+        RETURNING id,scope,scope_type,permissions,requests,COALESCE(scope_since,created_at)::text AS created_at,allowed_emails,revision,exclusions <> '{}'::jsonb AS has_exclusions`, [digest(token), kind]);
       const key = result.rows[0];
       if (!key) return res.status(401).json({ error: '密钥无效、已暂停或模块已关闭' });
       const log = { actor: 'api:' + kind, action, target: String(key.id), ip: extractClientIp(req) };
