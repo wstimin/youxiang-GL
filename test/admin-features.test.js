@@ -70,12 +70,12 @@ test('mail, alias, and TOTP records have scoped edit routes', () => {
   assert.match(adminHtml, /class="admin-presence"/);
   assert.match(adminHtml, /id="unmatched-table"/);
   assert.match(adminHtml, /vendor\/lucide\.js\?v=20260809-7/);
-  assert.match(adminHtml, /alias-actions\.js\?v=130-1/);
-  assert.match(adminHtml, /admin\.js\?v=130-1/);
+  assert.match(adminHtml, /alias-actions\.js\?v=134-1/);
+  assert.match(adminHtml, /admin\.js\?v=134-1/);
   for (const script of ['expiry','source-editor']) {
     assert.ok(adminHtml.includes('/assets/'+script+'.js?v=121-1'));
   }
-  assert.match(adminHtml, /operations\.js\?v=130-1/);
+  assert.match(adminHtml, /operations\.js\?v=134-1/);
   assert.match(adminHtml, /admin-design\.css\?v=133-1/);
   assert.match(adminHtml, /grant-controls\.js\?v=133-1/);
   assert.match(adminHtml, /query-exclusions\.js\?v=133-1/);

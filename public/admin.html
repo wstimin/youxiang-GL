@@ -134,6 +134,7 @@
                   <button id="export-new-aliases" class="btn btn-secondary"><i data-lucide="download" class="icon"></i>导出新增</button>
                   <button id="export-selected-aliases" class="btn btn-secondary"><i data-lucide="list-checks" class="icon"></i>导出选中</button>
                   <button id="export-undistributed-aliases" class="btn btn-secondary"><i data-lucide="inbox" class="icon"></i>导出未分发</button>
+                  <button id="export-code-links" class="btn btn-secondary" disabled><i data-lucide="link" class="icon"></i>导出选中取码链接</button>
                   <button id="export-all-aliases" class="btn btn-secondary"><i data-lucide="archive" class="icon"></i>导出全部</button>
                 </div>
               </details>
@@ -151,6 +152,7 @@
               <span aria-live="polite"></span>
               <button class="btn btn-secondary" data-distribute="yes">标记已分发</button>
               <button class="btn btn-secondary" data-distribute="no">取消分发</button>
+              <button class="btn btn-secondary" data-revoke-links>撤销取码链接</button>
               <button class="btn btn-secondary" data-enabled="true">启用</button>
               <button class="btn btn-secondary" data-enabled="false">停用</button>
               <button class="btn btn-secondary" data-clear-selection>清空选择</button>
@@ -230,6 +232,7 @@
     <button data-format="pair">邮箱--密钥 <small>默认</small></button>
     <button data-format="address">邮箱地址</button>
     <button data-format="token">查询密钥</button>
+    <button data-format="link" title="首次复制时生成。持有链接即可查看当前及后续有效验证码">取码链接 <small>仅验证码</small></button>
     <button data-format="url">查询网址＋邮箱--密钥</button>
   </div>
   <script src="/assets/vendor/lucide.js?v=20260809-7"></script>
@@ -238,10 +241,10 @@
   <script src="/assets/grant-controls.js?v=133-1"></script>
   <script src="/assets/query-exclusions.js?v=133-1"></script>
   <script src="/assets/key-editor.js?v=133-1"></script>
-  <script src="/assets/operations.js?v=130-1"></script>
+  <script src="/assets/operations.js?v=134-1"></script>
   <script src="/assets/source-editor.js?v=121-1"></script>
   <script src="/assets/integrations.js?v=133-1"></script>
-  <script src="/assets/alias-actions.js?v=130-1"></script>
-  <script src="/assets/admin.js?v=130-1"></script>
+  <script src="/assets/alias-actions.js?v=134-1"></script>
+  <script src="/assets/admin.js?v=134-1"></script>
 </body>
 </html>

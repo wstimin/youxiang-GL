@@ -245,6 +245,9 @@ const auditActionLabels = Object.freeze({
   admin_message_opened: '已查看聚合邮件正文',
   alias_created: '已创建邮箱',
   alias_edited: '已编辑邮箱',
+  code_links_copy: '获取取码链接',
+  code_links_export: '导出取码链接',
+  code_links_revoke: '撤销取码链接',
   aliases_copy_requested: '已请求复制子邮箱',
   aliases_distributed: '标记已分发',
   aliases_undistributed: '取消分发',
@@ -582,6 +585,7 @@ function render() {
       <td><span class="alias-note" title="${escapeHtml(row.label)}">${escapeHtml(row.label || '—')}</span></td>
       <td><div class="alias-meta"><span class="mono-value">末六位 ${escapeHtml(row.token_hint || '-')}</span>
         <small title="${row.exported_at ? formatDate(row.exported_at) : ''}">${row.exported_at ? '已导出' : '未导出'}</small>
+        ${row.has_code_link ? '<small title="在更多操作中撤销">已生成取码链接</small>' : ''}
         ${row.token_recoverable ? '' : '<small class="danger-text">旧密钥不可恢复</small>'}</div></td>
       <td>${aliasStatus(row)}</td>
       <td>${aliasDistribution(row)}</td>
@@ -884,10 +888,14 @@ function bindRowActions() {
     const row = adminPagination[more].rows.find(item => String(item.id) === id);
     const alias = more === 'aliases';
     const name = row.address || row.email;
-    openModal('更多操作', `<p>${escapeHtml(name)}</p><div class="form-actions">${alias ? '<button class="btn btn-secondary" data-reset>重置密钥</button>' : ''}<button class="btn btn-danger" data-delete>删除${alias ? '子' : '母'}邮箱</button></div>`);
+    const codeLinks = alias ? `<p class="muted">${row.has_code_link?'已生成取码链接，可在「复制」菜单再次复制。':'在「复制」菜单选择「取码链接」即可生成。'}链接持有人可查看当前和后续有效验证码。</p>
+      ${row.has_code_link ? '<button class="btn btn-secondary" data-revoke-link>撤销取码链接</button>' : ''}` : '';
+    openModal('更多操作', `<p>${escapeHtml(name)}</p>${codeLinks}<div class="form-actions">${alias ? '<button class="btn btn-secondary" data-reset>重置密钥</button>' : ''}<button class="btn btn-danger" data-delete>删除${alias ? '子' : '母'}邮箱</button></div>`);
+    const revoke = modalRoot.querySelector('[data-revoke-link]');
+    if (revoke) revoke.onclick = () => revokeCodeLinks([row],revoke);
     const base = '/api/admin/' + (alias ? 'aliases' : 'mail-account') + '/' + id;
     if (alias) modalRoot.querySelector('[data-reset]').onclick = async () => {
-      if (!confirm(`确认重置 ${name} 的密钥？旧密钥将立即失效。`)) return;
+      if (!confirm(`确认重置 ${name} 的密钥？旧密钥和取码链接将立即失效。`)) return;
       try {
         const data = await api(base + '/regenerate', { method:'POST' });
         await loadState();
@@ -895,7 +903,7 @@ function bindRowActions() {
       } catch (error) { toastMessage(error.message); }
     };
     modalRoot.querySelector('[data-delete]').onclick = async () => {
-      if (!confirm(`确认删除 ${name}？${alias ? '旧密钥失效，历史邮件将解除绑定。' : '所有关联子邮箱和邮件将被删除。'}`)) return;
+      if (!confirm(`确认删除 ${name}？${alias ? '旧密钥和取码链接失效，历史邮件将解除绑定。' : '所有关联子邮箱和邮件将被删除。'}`)) return;
       try {
         await api(base, {method:'DELETE'});
         if (alias) selectedAliases.delete(String(id));
@@ -1004,7 +1012,7 @@ function openAliasEditor(id) {
       const mailAccountId = document.querySelector('#edit-alias-account').value;
       const address = document.querySelector('#edit-alias-address').value.trim().toLowerCase();
       const confirmRebind = mailAccountId !== String(alias.mail_account_id) || address !== alias.address;
-      if (confirmRebind && !confirm(`更换绑定会隔离 ${alias.message_count} 封历史邮件并撤销旧查询密钥和原查询 API 授权。保存后请重新查看或导出密钥。继续吗？`)) return;
+      if (confirmRebind && !confirm(`更换绑定会隔离 ${alias.message_count} 封历史邮件并撤销旧查询密钥、取码链接和原查询 API 授权。保存后请重新查看或导出密钥。继续吗？`)) return;
       await api(`/api/admin/aliases/${id}`, { method: 'PATCH', body: JSON.stringify({
         mailAccountId, address, confirmRebind,
         label: document.querySelector('#edit-alias-label').value,

@@ -17,6 +17,8 @@ test('copy and TXT share the same pair format and keep keys outside the query UR
   );
   const rows = [{address:'one@example.test',token:'first'},{address:'two@example.test',token:'second'}];
   const pairs = 'one@example.test--first\ntwo@example.test--second';
+  assert.equal(format([{path:'/code/a'},{path:'/code/b'}],'link','https://example.test'),
+    'https://example.test/code/a\nhttps://example.test/code/b');
   assert.equal(format(rows,'pair'),pairs);
   assert.equal(format(rows,'address'),'one@example.test\ntwo@example.test');
   assert.equal(format(rows,'token'),'first\nsecond');
@@ -142,4 +144,95 @@ test('admin copy, export and distribution use independent state and bind to key 
   assert.deepEqual([report.disabled,report.expired,report.skipped],[1,1,1]);
   assert.equal((await confirm(report)).confirmed,1);
   assert.equal((await list('status=expiring'))[0].exported_at,null);
+});
+
+test('single links return only the latest live code and can be revoked independently', async t => {
+  const {seed,base,rows,query,initDatabase} = await fixture(t);
+  const {encrypt} = require('../src/lib');
+  const first = await seed(1);
+  await seed(2);
+  await query('ALTER TABLE aliases DROP COLUMN code_link_digest, DROP COLUMN code_link_encrypted, DROP COLUMN code_link_revision');
+  await initDatabase();
+  const admin = async (path,body,status=200,headers={},method=body?'POST':'GET') => {
+    const res = await fetch(base+'/api/admin/'+path,{
+      method,headers:{Cookie:'cv_session=session','Content-Type':'application/json','X-CSRF-Token':'csrf',...headers},
+      body:body && JSON.stringify(body)
+    });
+    assert.equal(res.status,status,path);
+    if (path==='aliases/code-links' && status===200) assert.match(res.headers.get('cache-control'),/no-store/);
+    return res.json();
+  };
+  const links = (items,action='copy',status=200,headers) => admin('aliases/code-links',{items,action},status,headers);
+  const read = async (path,status,code=null) => {
+    const res = await fetch(base+path);
+    assert.match(res.headers.get('cache-control'),/no-store/);
+    assert.match(res.headers.get('content-type'),/application\/json/);
+    assert.equal(res.status,({invalid:404,limited:429})[status] || 200);
+    if (status==='limited') assert.ok(Number(res.headers.get('retry-after'))>0);
+    assert.deepEqual(await res.json(),{status,code});
+  };
+  const a={id:1,version:1,linkRevision:0};
+  const b={...a,id:2};
+  await links([a],'copy',401,{Cookie:''});
+  await links([a],'revoke',403,{'X-CSRF-Token':''});
+  for (const items of [[],[a,a],[null],[{id:1,version:1}],Array.from({length:501},(_,i)=>({...a,id:i+1}))]) {
+    await links(items,'copy',400);
+  }
+  await links([a],'other',400);
+  await read('/code/'+first.token,'invalid');
+  await read('/code/cl_bad','invalid');
+  await query('UPDATE aliases SET enabled=false WHERE id=2');
+  await links([a,b],'export',409);
+  assert.equal((await rows('SELECT id FROM aliases WHERE code_link_digest IS NOT NULL')).length,0);
+  await query('UPDATE aliases SET enabled=true WHERE id=2');
+  const [{path}] = (await links([a])).links;
+  assert.match(path,/^\/code\/cl_[A-Za-z0-9_-]{43}$/);
+  const result=(await links([b,a],'export')).links;
+  assert.deepEqual(result.map(x=>x.address),['alias2@example.test','alias1@example.test']);
+  assert.equal(result[1].path,path);
+  const other=result[0].path;
+  assert.notEqual(other,path);
+  const list=await admin('lists/aliases');
+  assert.ok(list.rows.every(row=>row.has_code_link && row.code_link_revision===0 && !row.exported_at && !row.distributed_at));
+  const stored=JSON.stringify([list,await rows('SELECT * FROM aliases'),await rows('SELECT * FROM audit_logs')]);
+  assert.ok(!stored.includes(path.slice(6)) && !stored.includes(other.slice(6)) && !stored.includes(first.token));
+  await read(path,'waiting');
+  const mail=(uid,code,age,ttl=5,retention=30)=>query(
+    `INSERT INTO mail_messages(mail_account_id,alias_id,uid,uid_validity,subject,body_text_encrypted,code_encrypted,
+       code_expires_at,received_at,mail_expires_at)
+     VALUES (1,1,$1,'test','private',$2,$3,NOW()+$4::int*interval '1 minute',
+       NOW()-$5::int*interval '1 minute',NOW()+$6::int*interval '1 minute')`,
+    [uid,encrypt('private body'),code && encrypt(code),ttl,age,retention]);
+  await mail(1,'012345',2);
+  await mail(2,'111111',3);
+  await mail(3,'222222',1,-1);
+  await mail(4,'333333',1,5,-1);
+  await mail(5,null,0);
+  await read(path,'received','012345');
+  await read(other,'waiting');
+  await mail(6,'000007',0);
+  await read(path,'received','000007');
+  await query('UPDATE mail_accounts SET enabled=false');
+  await read(path,'invalid');
+  await query('UPDATE mail_accounts SET enabled=true');
+  await query("UPDATE aliases SET token_expires_at=now()-interval '1 hour' WHERE id=1");
+  await read(path,'invalid');
+  assert.equal((await links([a],'revoke')).count,1);
+  await query('UPDATE aliases SET token_expires_at=NULL WHERE id=1');
+  await read(path,'invalid');
+  await links([a],'copy',409);
+  const renewed=(await links([{...a,linkRevision:1}])).links[0].path;
+  assert.notEqual(renewed,path);
+  await read(path,'invalid');
+  await read(renewed,'received','000007');
+  assert.equal((await admin('aliases/copy',{items:[a]})).aliases[0].token,first.token);
+  await admin('aliases/1/regenerate',{});
+  await read(renewed,'invalid');
+  await read(other,'waiting');
+  await admin('aliases/2',{address:'changed@example.test',mailAccountId:1,confirmRebind:true},200,{},'PATCH');
+  await read(other,'invalid');
+  await seed(3);
+  const third=(await links([{...a,id:3}])).links[0].path;
+  for (let i=0;i<60;i++) await read(third,'waiting');
+  await read(third,'limited');
 });

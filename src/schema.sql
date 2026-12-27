@@ -125,6 +125,12 @@ ALTER TABLE aliases ADD COLUMN IF NOT EXISTS totp_secret_encrypted TEXT;
 ALTER TABLE aliases ADD COLUMN IF NOT EXISTS totp_issuer TEXT NOT NULL DEFAULT '';
 ALTER TABLE aliases ADD COLUMN IF NOT EXISTS totp_account_name TEXT NOT NULL DEFAULT '';
 ALTER TABLE aliases ADD COLUMN IF NOT EXISTS token_encrypted TEXT;
+ALTER TABLE aliases ADD COLUMN IF NOT EXISTS code_link_digest TEXT;
+ALTER TABLE aliases ADD COLUMN IF NOT EXISTS code_link_encrypted TEXT;
+ALTER TABLE aliases ADD COLUMN IF NOT EXISTS code_link_revision INTEGER NOT NULL DEFAULT 0;
+CREATE UNIQUE INDEX IF NOT EXISTS aliases_code_link_digest_idx
+  ON aliases(code_link_digest) WHERE code_link_digest IS NOT NULL;
+
 ALTER TABLE aliases ADD COLUMN IF NOT EXISTS distributed_at TIMESTAMPTZ;
 ALTER TABLE aliases ADD COLUMN IF NOT EXISTS distribution_note TEXT NOT NULL DEFAULT '';
 

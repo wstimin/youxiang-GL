@@ -822,6 +822,7 @@ app.get('/api/admin/lists/:resource', ...adminApi(async (req, res) => {
       ${filter}`;
     countSql = `SELECT COUNT(*)::int AS total FROM aliases a ${where}`;
     rowsSql = `SELECT a.id, a.mail_account_id, m.email AS mail_account_email, a.address, a.label, a.enabled,
+      (a.code_link_digest IS NOT NULL) AS has_code_link, a.code_link_revision,
       a.token_hint, a.token_expires_at, a.created_at, a.key_version, a.exported_at, a.distributed_at, a.distribution_note,
       (SELECT count(*)::int FROM mail_messages WHERE alias_id = a.id AND mail_expires_at > NOW()) AS message_count, (a.token_encrypted IS NOT NULL) AS token_recoverable,
       (SELECT received_at FROM mail_messages v WHERE v.alias_id = a.id AND v.mail_expires_at > NOW() ORDER BY received_at DESC LIMIT 1) AS last_received_at
@@ -1220,6 +1221,7 @@ app.patch('/api/admin/aliases/:id', ...adminApi(async (req, res) => {
       const token = 'cv_' + randomToken(24);
       await db.query(
         `UPDATE aliases SET mail_account_id = $1, address = $2, token_digest = $3, token_encrypted = $4,
+         code_link_digest = NULL, code_link_encrypted = NULL,
          token_hint = $5, key_version = key_version + 1, exported_at = NULL, distributed_at = NULL, distribution_note = '', bound_since = NOW()
          WHERE id = $6`, [accountId, address, digest(token), encrypt(token), token.slice(-6), old.id]);
     }
@@ -1422,6 +1424,7 @@ app.post('/api/admin/aliases/:id/regenerate', ...adminApi(async (req, res) => {
   const token = `cv_${randomToken(24)}`;
   const result = await pool.query(
     `UPDATE aliases SET token_digest = $1, token_encrypted = $2, token_hint = $3,
+     code_link_digest = NULL, code_link_encrypted = NULL,
      key_version = key_version + 1, exported_at = NULL, distributed_at = NULL, distribution_note = '', updated_at = NOW()
      WHERE id = $4 AND (token_expires_at IS NULL OR token_expires_at > NOW()) RETURNING address`,
     [digest(token), encrypt(token), token.slice(-6), req.params.id]
@@ -1545,6 +1548,7 @@ app.get('/microsoft-callback',adminNetwork,(_req,res) => {
   res.sendFile(path.join(__dirname,'..','public','microsoft.html'));
 });
 require('./microsoft').registerMicrosoft(app, adminApi, testImap);
+require('./code-links').registerCodeLinks(app, {adminApi,aliasSelection,noStore,rateLimit});
 registerOperations(app, adminApi);
 require('./reconciliation').registerReconciliation(app, adminApi);
 require('./integrations').registerIntegrations(app, adminApi);
