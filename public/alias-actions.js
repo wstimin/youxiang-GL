@@ -58,6 +58,7 @@ function clearAliasSelection() {
 
 function bindAliasSelection(table, rows) {
   closeCopyOptions();
+  showCopyFormat();
   for (const row of rows) {
     const id = String(row.id);
     if (!selectedAliases.has(id)) continue;
@@ -124,65 +125,134 @@ function editDistribution(rows, cancel = false) {
 async function codeLinkRequest(rows, action) {
   const items = aliasItems(rows).map((item,i)=>({...item,linkRevision:rows[i].code_link_revision}));
   const data = await api('/api/admin/aliases/code-links',{method:'POST',body:JSON.stringify({items,action})});
-  if (action==='revoke' || rows.some(row=>!row.has_code_link)) {
+  if (action==='revoke' || action==='rotate' || rows.some(row=>!row.has_code_link)) {
     loadAdminList('aliases').catch(error=>toastMessage(error.message));
   }
   return data;
 }
 
-async function revokeCodeLinks(rows,button) {
+async function changeCodeLinks(rows,button,action) {
   if (!rows.length) return toastMessage('请先勾选子邮箱');
   const target = rows.length===1 ? rows[0].address : '所选 '+rows.length+' 个子邮箱';
-  if (!confirm('确认撤销 '+target+' 的取码链接？旧链接立即失效，原查询密钥不变。')) return;
+  const verb=action==='rotate'?'重新生成':'撤销';
+  if (!confirm('确认'+verb+' '+target+' 的取码链接？旧链接立即失效，原查询密钥不变。')) return;
   button.disabled=true;
   try {
-    const {count}=await codeLinkRequest(rows,'revoke');
+    const {count}=await codeLinkRequest(rows,action);
     for (const row of rows) selectedAliases.delete(String(row.id));
     updateAliasSelection();
     if (modalRoot.contains(button)) closeModal();
-    toastMessage('已撤销 '+count+' 条取码链接');
+    toastMessage('已'+verb+' '+count+' 条取码链接');
   } catch(error) { toastMessage(error.message); }
   finally { button.disabled=false; }
 }
 
-document.querySelector('#export-code-links').addEventListener('click',async event=>{
-  const button=event.currentTarget;
-  exportMenu.open=false;
-  const rows=aliasRows('selected');
-  if (!rows.length) return toastMessage('请先勾选子邮箱');
-  if (!confirm('将按「邮箱--取码链接」导出 '+rows.length+' 条记录，尚无链接的邮箱会自动生成。持有人可获取当前及后续有效验证码。继续吗？')) return;
-  button.disabled=true;
+const aliasFormats = {
+  pair:'邮箱--密钥',address:'仅邮箱',token:'仅查询密钥',link:'仅取码链接',
+  addressLink:'邮箱--取码链接',bundle:'邮箱--密钥--取码链接',url:'查询网址＋邮箱--密钥'
+};
+const includesLink=format=>['link','addressLink','bundle'].includes(format);
+const includesKey=format=>['pair','token','bundle','url'].includes(format);
+function formatPreference(key,fallback,allowed) {
   try {
-    const {links}=await codeLinkRequest(rows,'export');
-    downloadText('codemail-code-links-'+new Date().toISOString().slice(0,10)+'.txt',
-      links.map(row=>row.address+'--'+location.origin+row.path).join('\n'));
-    toastMessage('已导出 '+links.length+' 条取码链接');
-  } catch(error) { toastMessage(error.message); }
-  finally { button.disabled=!selectedAliases.size; }
-});
+    const value=localStorage.getItem('codemail.'+key);
+    if (allowed.includes(value)) return value;
+  } catch { /* Storage may be disabled. */ }
+  return fallback;
+}
+function savePreference(key,value) {
+  try { localStorage.setItem('codemail.'+key,value); } catch { /* Optional. */ }
+}
+let copyFormat=formatPreference('copyFormat','pair',Object.keys(aliasFormats));
+function showCopyFormat() {
+  const label=aliasFormats[copyFormat];
+  document.querySelector('#copy-preference').textContent='当前复制格式为「'+label+'」。';
+  for (const option of copyOptions.querySelectorAll('[data-format]')) option.setAttribute('aria-pressed',String(option.dataset.format===copyFormat));
+  for (const button of document.querySelectorAll('[data-copy-alias]')) button.title='复制'+label;
+}
+showCopyFormat();
 
-function formatAliasCopy(rows, format, origin) {
-  if (format === 'link') return rows.map(row => origin+row.path).join('\n');
-  if (format === 'address') return rows.map(row => row.address).join('\n');
-  if (format === 'token') return rows.map(row => row.token).join('\n');
-  const pairs = formatAliasSecrets(rows);
-  return format === 'url' ? origin + '/\n' + pairs : pairs;
+async function collectAliases(status,params=new URLSearchParams(),allowPartial=false) {
+  params.set('status',status);
+  params.set('pageSize','50');
+  const rows=[];
+  let total;
+  for (let page=1;page<=10;page++) {
+    params.set('page',String(page));
+    const data=await api('/api/admin/lists/aliases?'+params);
+    total ??= data.pagination.total;
+    if (total>500 && !allowPartial) throw new Error('当前格式每次最多导出 500 项，请分批勾选后导出');
+    rows.push(...data.rows);
+    if (page>=data.pagination.totalPages) break;
+  }
+  if (new Set(rows.map(r=>String(r.id))).size!==Math.min(total,500) || rows.length!==Math.min(total,500)) {
+    throw new Error('邮箱列表有变化，请刷新后重试');
+  }
+  return rows;
 }
 
-async function copyAliases(button, format = 'pair') {
+document.querySelector('#select-undistributed').onclick=async event=>{
+  const button=event.currentTarget;
+  if (selectedAliases.size && !confirm('使用当前关键词和母邮箱筛选未分发邮箱，将替换已选项。继续吗？')) return;
+  button.disabled=true;
+  try {
+    const rows=await collectAliases('undistributed',adminListParams('aliases'),true);
+    if (!rows.length) return toastMessage('当前范围内没有未分发邮箱');
+    selectedAliases.clear();
+    for (const row of rows) selectedAliases.set(String(row.id),row);
+    document.querySelector('#alias-status-filter').value='undistributed';
+    adminPagination.aliases.page=1;
+    updateAliasSelection();
+    await loadAdminList('aliases');
+    toastMessage('已选 '+selectedAliases.size+' 个未分发邮箱，每次最多 500 个');
+  } catch(error) { toastMessage(error.message); }
+  finally { button.disabled=false; }
+};
+
+async function combineLinks(rows,keys,action) {
+  if (keys && (keys.length!==rows.length || keys.some((item,i)=>item.address!==rows[i].address))) {
+    throw new Error('存在不可恢复的密钥或选择已变化，请刷新后重选');
+  }
+  const {links}=await codeLinkRequest(rows,action);
+  return keys ? links.map((row,i)=>({...row,token:keys[i].token})) : links;
+}
+
+document.querySelector('#export-code-links').onclick=()=>exportAliases('selected',aliasRows('selected'),'addressLink');
+
+function aliasColumns(format) {
+  return {pair:['address','token'],address:['address'],token:['token'],link:['codeLink'],
+    addressLink:['address','codeLink'],bundle:['address','token','codeLink']}[format];
+}
+function formattedAliasRows(rows,format,origin,csv=false) {
+  const columns=aliasColumns(format);
+  const records=rows.map(row=>columns.map(c=>c==='codeLink'?origin+row.path:row[c]));
+  if (!csv) return records.map(values=>values.join('--')).join('\n');
+  const quote=value=>{
+    let text=String(value);
+    if (/^[\s\u0000-\u001f]*[=+@-]/.test(text)) text="'"+text;
+    return '"'+text.replaceAll('"','""')+'"';
+  };
+  return '\uFEFF'+[columns,...records].map(values=>values.map(quote).join(',')).join('\r\n');
+}
+
+function formatAliasCopy(rows, format, origin) {
+  if (format==='url') return origin+'/\n'+formatAliasSecrets(rows);
+  return formattedAliasRows(rows,format,origin);
+}
+
+async function copyAliases(button, format = copyFormat) {
   const rows = aliasRows(button.dataset.copyAlias);
   if (!rows.length) return toastMessage('请先勾选子邮箱');
   if (!navigator.clipboard) return toastMessage('请通过 HTTPS 打开后台以使用剪贴板');
   button.disabled = true;
   try {
     const content = async () => {
-      if (format === 'link') {
-        const {links}=await codeLinkRequest(rows,'copy');
-        return formatAliasCopy(links,format,location.origin);
+      let data=rows;
+      if (includesKey(format)) {
+        data=(await api('/api/admin/aliases/copy', {method:'POST',body:JSON.stringify({items:aliasItems(rows)})})).aliases;
       }
-      if (format === 'address') return formatAliasCopy(rows,format);
-      const data = await api('/api/admin/aliases/copy', {method:'POST',body:JSON.stringify({items:aliasItems(rows)})});
-      return formatAliasCopy(data.aliases,format,location.origin);
+      if (includesLink(format)) data=await combineLinks(rows,includesKey(format)?data:null,'copy');
+      return formatAliasCopy(data,format,location.origin);
     };
     // Start the clipboard write inside the click event, including on Safari.
     if (window.ClipboardItem && navigator.clipboard.write) {
@@ -194,7 +264,10 @@ async function copyAliases(button, format = 'pair') {
     } else await navigator.clipboard.writeText(await content());
     button.classList.add('copied');
     setTimeout(() => button.classList.remove('copied'),1500);
-    toastMessage(format==='link' ? '已复制 '+rows.length+' 条取码链接，请妥善保管' : `已复制 ${rows.length} 项`);
+    copyFormat=format;
+    savePreference('copyFormat',format);
+    showCopyFormat();
+    toastMessage('已复制 '+rows.length+' 项 · '+aliasFormats[format]);
   } catch (error) {
     toastMessage(error instanceof DOMException ? '复制失败，请允许浏览器访问剪贴板' : error.message);
   } finally {

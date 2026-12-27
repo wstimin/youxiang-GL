@@ -95,6 +95,9 @@ function registerIntegrations(app, adminApi) {
             (reply[1].queryKey || reply[1].items?.some(item => item.queryKey))) {
           log.action += '+aliasKey';
         }
+        if (kind==='query' && status===200 && (reply[1].codeLink || reply[1].items?.some(item=>item.codeLink))) {
+          log.action += key.issuedLinks ? '+autoCodeLink' : '+codeLink';
+        }
         if (key.requests <= 61) await audit({ ...log, detail: status < 400 ? 'ok' : String(status) });
       }
       res.status(reply[0]).json(reply[1]);

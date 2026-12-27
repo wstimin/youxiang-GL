@@ -4,7 +4,7 @@ const {pool, transaction, audit, extractClientIp, digest, randomToken, normalize
 const {expiryDate} = require('../public/expiry');
 
 const grants = {
-  query: ['address','code','list','body','aliasKey'],
+  query: ['address','code','list','body','aliasKey','codeLink','autoCodeLink'],
   manage: ['list','create','label','toggle','delete','import','accountStatus','accountCreate','accountImport','accountEdit','accountDelete']
 };
 const error = (message,status=400) => ({status,body:{error:message}});
@@ -57,7 +57,7 @@ async function readKeys(kind) {
       WHERE actor='api:'||$1 AND created_at>=CURRENT_DATE GROUP BY target
     )
     SELECT k.id,k.name,k.hint,k.scope_type,k.permissions,k.allowed_emails,k.paused,k.revision,
-      k.exclusions,
+      k.exclusions,k.code_link_origin,
       CASE WHEN k.exclusions='{}'::jsonb THEN 0 ELSE (
         SELECT count(*)::int FROM aliases a WHERE ${excluded} AND (
           k.scope_type='all' OR (k.scope_type='accounts' AND a.mail_account_id=ANY(k.scope))
@@ -88,6 +88,18 @@ async function configuration(db,kind,body,current) {
   const permissions = Array.isArray(body.permissions) ? [...new Set(body.permissions)] : [];
   if (!name || name.length>80) return error('请填写 1 至 80 字的密钥名称');
   if (!permissions.length || !permissions.every(p=>grants[kind].includes(p))) return error('请选择有效权限');
+  const links = permissions.includes('codeLink');
+  if (permissions.includes('autoCodeLink') && !links) return error('自动生成需要同时授权获取取码链接');
+  let origin = null;
+  if (links) {
+    if (!permissions.some(p=>p!=='codeLink' && p!=='autoCodeLink')) return error('请选择至少一项查询接口权限');
+    const value = body.codeLinkOrigin ?? current?.code_link_origin;
+    let url;
+    try { url = new URL(value); } catch { return error('请填写取码链接的 HTTPS 站点地址'); }
+    if (url.protocol!=='https:' || url.username || url.password || url.pathname!=='/' || url.search || url.hash ||
+        typeof value!=='string' || value.length>512 || value.includes('\\')) return error('取码站点只允许 HTTPS 域名和端口');
+    origin = url.origin;
+  }
   if (body.scopeType===null || (kind==='query' ? !['aliases','accounts','all'].includes(type) : type!=='accounts')
       || (body.scope !== undefined && !Array.isArray(body.scope))) return error('授权范围无效');
   const scope = [...new Set((body.scope || []).map(id=> typeof id==='string' && /^\d+$/.test(id) ? Number(id) : id))];
@@ -119,11 +131,12 @@ async function configuration(db,kind,body,current) {
   const prior = current?.exclusions || {};
   const exclusions = body.exclusions===undefined ? prior : await normalizeExclusions(db,body.exclusions,prior);
   if (!exclusions) return error('排除规则无效，请检查备注、分发状态和邮箱选择');
-  return {type,name,scope,allowed,permissions,expires,scopeChanged,exclusions};
+  return {type,name,scope,allowed,permissions,expires,scopeChanged,exclusions,origin};
 }
 
 function describe(before,after) {
   const parts = [];
+  if (before.code_link_origin!==after.origin) parts.push('取码站点已变更');
   if (before.name!==after.name) parts.push('名称已更新');
   if (after.scopeChanged) {
     const prior = before.scope_type===after.type ? before.scope.map(Number) : [];
@@ -159,8 +172,8 @@ function registerKeyRoutes(app, adminApi, admin) {
       if (config.status) return config;
       const {name,scope,permissions,expires,allowed,type} = config;
       const token = newToken(kind);
-      const key = await db.query(`INSERT INTO api_keys(kind,name,token_digest,hint,scope,permissions,expires_at,allowed_emails,scope_type,exclusions)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id`,[kind,name,digest(token),token.slice(-5),scope,permissions,expires,allowed,type,JSON.stringify(config.exclusions)]);
+      const key = await db.query(`INSERT INTO api_keys(kind,name,token_digest,hint,scope,permissions,expires_at,allowed_emails,scope_type,exclusions,code_link_origin)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING id`,[kind,name,digest(token),token.slice(-5),scope,permissions,expires,allowed,type,JSON.stringify(config.exclusions),config.origin]);
       await record(req,'created',key.rows[0].id,`${type} · ${scope.length}${Object.keys(config.exclusions).length?' · 已设排除规则':''} · ${permissions.join('/')} · ${expires?.toISOString() || '永久'}`,db);
       return {status:201,body:{token}};
     });
@@ -173,7 +186,7 @@ function registerKeyRoutes(app, adminApi, admin) {
     const body = req.body || {};
     const action = req.method==='DELETE' ? 'revoked' : body.action ?? 'edit';
     const result = await transaction(async db=>{
-      const {rows:[key]} = await db.query(`SELECT id,name,scope,scope_type,permissions,allowed_emails,exclusions,
+      const {rows:[key]} = await db.query(`SELECT id,name,scope,scope_type,permissions,allowed_emails,exclusions,code_link_origin,
         expires_at,paused,revision,COALESCE(scope_since,created_at)::text AS since
         FROM api_keys WHERE kind=$1 AND id=$2 FOR UPDATE`,[kind,id]);
       if (!key) return notFound();
@@ -187,8 +200,8 @@ function registerKeyRoutes(app, adminApi, admin) {
         if (config.status) return config;
         const {name,type,scope,permissions,allowed,expires,scopeChanged} = config;
         await db.query(`UPDATE api_keys SET name=$2,scope_type=$3,scope=$4,permissions=$5,allowed_emails=$6,
-          expires_at=$7,exclusions=$9,scope_since=CASE WHEN $8 THEN NOW() ELSE scope_since END,revision=revision+1 WHERE id=$1`,
-          [id,name,type,scope,permissions,allowed,expires,scopeChanged,JSON.stringify(config.exclusions)]);
+          expires_at=$7,exclusions=$9,code_link_origin=$10,scope_since=CASE WHEN $8 THEN NOW() ELSE scope_since END,revision=revision+1 WHERE id=$1`,
+          [id,name,type,scope,permissions,allowed,expires,scopeChanged,JSON.stringify(config.exclusions),config.origin]);
         detail = describe(key,config);
       } else if (action==='renew') {
         const expires = termFor(body,key);

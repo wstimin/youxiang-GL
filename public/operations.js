@@ -407,7 +407,8 @@ function bindBulk(table, key, rows) {
     const button = event.target.closest('button');
     if (!button) return;
     if (button.hasAttribute('data-clear-selection')) return clearAliasSelection();
-    if (button.hasAttribute('data-revoke-links')) return revokeCodeLinks(aliasRows('selected'),button);
+    if (button.hasAttribute('data-revoke-links')) return changeCodeLinks(aliasRows('selected'),button,'revoke');
+    if (button.hasAttribute('data-rotate-links')) return changeCodeLinks(aliasRows('selected'),button,'rotate');
     if (button.dataset.distribute) return editDistribution(aliasRows('selected'),button.dataset.distribute === 'no');
     const ids = selection();
     const enabled = button.dataset.enabled === 'true';

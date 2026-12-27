@@ -1,11 +1,12 @@
 'use strict';
 
 const integrationLabels = {
-  query: ['查询 API','按邮箱范围分别授权地址、验证码、邮件列表、正文和子邮箱查询密钥。','创建查询密钥','查询密钥','仅取码时勾选「读取验证码」即可。子邮箱查询密钥可用于前台查看邮件，请仅授权给可信平台。'],
+  query: ['查询 API','按邮箱范围分别授权地址、验证码、邮件列表、正文、查询密钥和取码链接。','创建查询密钥','查询密钥','仅取码时勾选「读取验证码」即可。子邮箱查询密钥可用于前台查看邮件，请仅授权给可信平台。'],
   manage: ['管理 API','为外部系统单独分配邮箱管理权限，不允许读取邮件正文。','创建管理密钥','管理密钥','管理密钥按母邮箱授权，操作范围包含其下所有子邮箱。不会返回授权密码或查询密钥。'],
   provider: ['第三方 API 接入','通过自定义 API、固定接口或 Microsoft Graph 同步收件记录。','自定义 API','接入来源','断开来源会停止后续同步，已收邮件仍按原保留期处理。']
 };
 const permissionNames = { address:'读取邮箱地址', code:'读取验证码', batch_code:'批量查询验证码', batch_list:'批量查询邮件', list:'读取列表', body:'读取正文',
+  codeLink:'获取子邮箱取码链接', autoCodeLink:'自动生成取码链接',
   aliasKey:'获取子邮箱查询密钥', batch_aliasKey:'批量获取子邮箱查询密钥',
   create:'创建子邮箱', label:'修改备注', toggle:'启停子邮箱', delete:'删除子邮箱', import:'批量导入子邮箱', accountStatus:'启停母邮箱', accountCreate:'新增母邮箱', accountImport:'导入母邮箱', accountEdit:'母邮箱备注', accountDelete:'删除空母邮箱' };
 const apiHelp = {
@@ -15,8 +16,12 @@ const apiHelp = {
 
 读取邮箱地址
 GET /api/v1/query/aliases?limit=50&offset=0
-返回有效子邮箱的 id 和 address，已授权时附带 queryKey。将 nextOffset 作为下一页 offset，为 null 时结束。
+返回有效子邮箱的 id 和 address，按授权附带 queryKey 和 codeLink。将 nextOffset 作为下一页 offset，为 null 时结束。
 读取邮箱地址和读取验证码独立授权，获取两者时可在同一把查询密钥上同时勾选。
+
+获取子邮箱取码链接（codeLink，默认关闭）
+与读取邮箱地址、验证码、列表、正文或查询密钥权限组合使用，原接口按邮箱返回 codeLink，无需额外请求。未授权时省略，暂无可用链接时为 null。
+另行勾选自动生成取码链接（autoCodeLink）后，首次查询可签发新链接。撤销、重置或改绑后仅管理员可重新签发。链接独立于 API 密钥，停用 API 不会撤销已发出的链接。
 
 获取子邮箱查询密钥（独立权限 aliasKey，默认关闭）
 与原接口权限同时开启时自动附带 queryKey，无需额外请求或传参。
@@ -185,7 +190,7 @@ function openQueryTest() {
       </select></label>
       <label class="field">翻页游标<input name="cursor" placeholder="可选，填入 nextCursor"></label>
     </div>
-    <small class="muted">同时授权获取子邮箱查询密钥时，正式响应会包含完整 queryKey。这里仅展示末六位。</small>
+    <small class="muted">正式响应按授权返回完整 queryKey 和 codeLink，此处仅显示末六位。开启自动生成时，测试请求也会签发链接。</small>
     <button class="btn btn-primary">发送请求</button>
     <pre role="status" class="api-help" hidden></pre>
   </form>`);
@@ -258,7 +263,7 @@ function openQueryTest() {
     try {
       const response = await fetch(path,init);
       const result = await response.json();
-      const maskKey = (name,value) => name === 'queryKey' && value ? 'cv_…' + value.slice(-6) : value;
+      const maskKey = (name,value) => ['queryKey','codeLink'].includes(name) && typeof value==='string' ? (name==='codeLink'?'cl_…':'cv_…') + value.slice(-6) : value;
       if (!pending.signal.aborted && form.isConnected) display('HTTP ' + response.status + '\n' + JSON.stringify(result,maskKey,2));
     } catch {
       if (!pending.signal.aborted && form.isConnected) display('请求失败，请检查网络及服务状态');

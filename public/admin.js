@@ -248,6 +248,7 @@ const auditActionLabels = Object.freeze({
   code_links_copy: '获取取码链接',
   code_links_export: '导出取码链接',
   code_links_revoke: '撤销取码链接',
+  code_links_rotate: '重新生成取码链接',
   aliases_copy_requested: '已请求复制子邮箱',
   aliases_distributed: '标记已分发',
   aliases_undistributed: '取消分发',
@@ -889,10 +890,17 @@ function bindRowActions() {
     const alias = more === 'aliases';
     const name = row.address || row.email;
     const codeLinks = alias ? `<p class="muted">${row.has_code_link?'已生成取码链接，可在「复制」菜单再次复制。':'在「复制」菜单选择「取码链接」即可生成。'}链接持有人可查看当前和后续有效验证码。</p>
+      <button class="btn btn-secondary" data-export-one>导出</button>
+      <button class="btn btn-secondary" data-rotate-link>重新生成取码链接</button>
       ${row.has_code_link ? '<button class="btn btn-secondary" data-revoke-link>撤销取码链接</button>' : ''}` : '';
     openModal('更多操作', `<p>${escapeHtml(name)}</p>${codeLinks}<div class="form-actions">${alias ? '<button class="btn btn-secondary" data-reset>重置密钥</button>' : ''}<button class="btn btn-danger" data-delete>删除${alias ? '子' : '母'}邮箱</button></div>`);
     const revoke = modalRoot.querySelector('[data-revoke-link]');
-    if (revoke) revoke.onclick = () => revokeCodeLinks([row],revoke);
+    if (revoke) revoke.onclick = () => changeCodeLinks([row],revoke,'revoke');
+    if (alias) {
+      modalRoot.querySelector('[data-export-one]').onclick=()=>exportAliases('selected',[row]);
+      const rotate=modalRoot.querySelector('[data-rotate-link]');
+      rotate.onclick=()=>changeCodeLinks([row],rotate,'rotate');
+    }
     const base = '/api/admin/' + (alias ? 'aliases' : 'mail-account') + '/' + id;
     if (alias) modalRoot.querySelector('[data-reset]').onclick = async () => {
       if (!confirm(`确认重置 ${name} 的密钥？旧密钥和取码链接将立即失效。`)) return;
@@ -1046,8 +1054,8 @@ function formatAliasSecrets(rows) {
   return rows.map((row) => `${row.address}--${row.token}`).join('\n');
 }
 
-function downloadText(filename, value) {
-  const blob = new Blob([value], { type: 'text/plain;charset=utf-8' });
+function downloadText(filename, value, type='text/plain;charset=utf-8') {
+  const blob = new Blob([value], {type});
   const link = document.createElement('a');
   link.href = URL.createObjectURL(blob);
   link.download = filename;
@@ -1270,39 +1278,75 @@ document.querySelector('#message-search')?.addEventListener('input', () => {
   inbox.searchTimer = setTimeout(() => loadInbox().catch(error => toastMessage(error.message)), 250);
 });
 
-async function exportAliases(mode, button) {
-  button.closest('details').open = false;
-  button.disabled = true;
-  try {
-    const data = mode === 'selected'
-      ? await api('/api/admin/aliases/export/selected', {method:'POST',body:JSON.stringify({items:aliasItems(aliasRows('selected'))})})
-      : await api(`/api/admin/aliases/export?mode=${mode}`);
-    if (!data.aliases.length) {
-      return toastMessage(data.skipped ? '没有可导出的密钥，请先重置旧密钥' : mode === 'new' ? '没有尚未导出的新增邮箱' : mode === 'undistributed' ? '没有未分发的邮箱' : '没有可导出的邮箱密钥');
-    }
-    if ((data.disabled || data.expired || data.skipped) &&
-        !confirm(`此次导出范围内有 ${data.disabled} 个停用项、${data.expired} 个过期项，另有 ${data.skipped} 个密钥无法恢复将跳过。继续下载吗？`)) return;
-    downloadText(`icloud-hq-aliases-${mode}-${new Date().toISOString().slice(0, 10)}.txt`, formatAliasSecrets(data.aliases));
+function exportAliases(mode,selection=aliasRows('selected'),preset) {
+  exportMenu.open=false;
+  if (mode==='selected' && !selection.length) return toastMessage('请先勾选子邮箱');
+  const choices=Object.keys(aliasFormats).filter(f=>f!=='url');
+  const scope={new:'未导出密钥的邮箱',all:'全部邮箱',undistributed:'未分发邮箱',selected:'选中的 '+selection.length+' 个邮箱'}[mode];
+  openModal('导出'+scope,`<form id="delivery-export" class="form-grid">
+    <label class="field">导出内容<select name="format">${choices.map(f=>'<option value="'+f+'">'+aliasFormats[f]+'</option>').join('')}</select></label>
+    <label class="field">文件类型<select name="file"><option value="txt">TXT 文本</option><option value="csv">CSV 表格</option></select></label>
+    <p class="muted" data-preview></p><p class="muted" data-notice></p>
+    <div class="form-actions"><button class="btn btn-primary" type="submit">下载文件</button></div>
+  </form>`);
+  const form=modalRoot.querySelector('#delivery-export');
+  const {format,file}=form.elements;
+  format.value=preset || formatPreference('exportFormat','pair',choices);
+  file.value=formatPreference('exportType','txt',['txt','csv']);
+  form.onchange=()=>{
+    form.querySelector('[data-preview]').textContent='每行字段为 '+aliasColumns(format.value).join(file.value==='csv'?', ':'--');
+    form.querySelector('[data-notice]').textContent=(includesLink(format.value)?'没有链接时会创建。持有人能持续取码，请妥善保管。':'')+
+      (includesKey(format.value)?'下载后标记密钥已导出。':'不改变密钥导出记录。')+'不会标记已分发。';
+  };
+  form.onchange();
+  form.onsubmit=async event=>{
+    event.preventDefault();
+    const dialog=form.closest('.modal');
+    if (dialog.getAttribute('aria-busy')==='true') return;
+    dialog.setAttribute('aria-busy','true');
+    const f=format.value, type=file.value;
+    for (const control of form.elements) control.disabled=true;
+    let downloaded=false;
     try {
-      await api('/api/admin/aliases/export/confirm', { method: 'POST', body: JSON.stringify({ exportToken: data.exportToken }) });
-    } catch (error) {
-      return toastMessage('已请求下载，但导出状态确认失败：' + error.message);
+      let rows=selection, data;
+      if (mode!=='selected' && (includesLink(f) || !includesKey(f))) {
+        rows=await collectAliases({new:'new',all:'',undistributed:'undistributed'}[mode]);
+        if (!rows.length) return toastMessage('当前范围没有可导出邮箱');
+      }
+      if (includesKey(f)) {
+        data=(mode==='selected'||includesLink(f))
+          ? await api('/api/admin/aliases/export/selected',{method:'POST',body:JSON.stringify({items:aliasItems(rows)})})
+          : await api(`/api/admin/aliases/export?mode=${mode}`);
+        if (!data.aliases.length) return toastMessage(data.skipped?'没有可导出的密钥，请先重置旧密钥':'没有可导出的邮箱');
+        if (includesLink(f) && (data.disabled || data.expired || data.skipped)) throw new Error('请取消勾选停用、过期或密钥不可恢复的邮箱后再导出');
+        if ((data.disabled || data.expired || data.skipped) &&
+          !confirm(`有 ${data.disabled} 个停用项、${data.expired} 个过期项，跳过 ${data.skipped} 个不可恢复的密钥。继续下载吗？`)) return;
+      }
+      const output=includesLink(f) ? await combineLinks(rows,data?.aliases,'export') : data?.aliases || rows;
+      const csv=type==='csv';
+      downloadText(`codemail-${mode}-${f}-${new Date().toISOString().slice(0,10)}.${type}`,
+        formattedAliasRows(output,f,location.origin,csv),csv?'text/csv;charset=utf-8':'text/plain;charset=utf-8');
+      downloaded=true;
+      savePreference('exportFormat',f);
+      savePreference('exportType',type);
+      if (data?.exportToken) {
+        await api('/api/admin/aliases/export/confirm',{method:'POST',body:JSON.stringify({exportToken:data.exportToken})});
+        loadAdminList('aliases').catch(error=>toastMessage(error.message));
+      }
+      toastMessage('已导出 '+output.length+' 项 · '+aliasFormats[f]);
+    } catch(error) { toastMessage(downloaded?'已下载，导出状态确认失败，请刷新核对':error.message); }
+    finally {
+      dialog.removeAttribute('aria-busy');
+      if (downloaded) closeModal();
+      else for (const control of form.elements) control.disabled=false;
     }
-    loadAdminList('aliases').catch(error => toastMessage(error.message));
-    toastMessage(data.skipped
-      ? `已导出 ${data.aliases.length} 条，跳过 ${data.skipped} 条不可恢复的旧密钥`
-      : `已导出 ${data.aliases.length} 条邮箱密钥`);
-  } catch (error) {
-    toastMessage(error.message);
-  } finally {
-    button.disabled = mode === 'selected' && !selectedAliases.size;
-  }
+  };
 }
 
-document.querySelector('#export-new-aliases').addEventListener('click', (event) => exportAliases('new', event.currentTarget));
-document.querySelector('#export-selected-aliases').addEventListener('click', event => exportAliases('selected', event.currentTarget));
-document.querySelector('#export-undistributed-aliases').addEventListener('click', event => exportAliases('undistributed', event.currentTarget));
-document.querySelector('#export-all-aliases').addEventListener('click', (event) => exportAliases('all', event.currentTarget));
+document.querySelector('#export-new-aliases').onclick=()=>exportAliases('new');
+document.querySelector('#export-selected-aliases').onclick=()=>exportAliases('selected');
+document.querySelector('#export-undistributed-aliases').onclick=()=>exportAliases('undistributed');
+document.querySelector('#export-all-aliases').onclick=()=>exportAliases('all');
 
 document.querySelector('#import-aliases').addEventListener('click', () => {
   if (!state.data.accountOptions.length) return toastMessage('请先接入母邮箱');

@@ -2,6 +2,8 @@
 
 const scopeNames = {aliases:'指定子邮箱',accounts:'指定母邮箱',all:'全部邮箱'};
 const permissionHelp = {
+  codeLink:'在已授权的查询结果中附带独立取码链接，持有人可持续读取验证码',
+  autoCodeLink:'首次查询时为从未签发的邮箱生成链接，撤销后仅管理员可重新签发',
   aliasKey:'已授权的地址、验证码和邮件接口将同时返回 cv_ 密钥，也支持单独获取',
   address:'获取授权子邮箱的地址和编号',code:'获取有效的邮件验证码',list:'查看发件人、主题和收件时间',body:'读取邮件内容与摘要，配合列表可全文检索',
   create:'登记已有子邮箱地址',label:'更新子邮箱的说明',toggle:'更改子邮箱可用状态',delete:'移除子邮箱记录',import:'一次添加多个子邮箱',
@@ -67,6 +69,7 @@ function grantReview(kind, data, payload, original, links, expiration) {
     ].filter(Boolean);
     facts.push(['排除规则',summary.join(' / ') || '无'],['已排除',(base.length-next.length)+' 个，实际授权 '+next.length+' 个']);
   }
+  if (payload.codeLinkOrigin) facts.push(['取码站点',payload.codeLinkOrigin]);
   if (original) {
     const outgoing=original.permissions.filter(p=>!permissions.includes(p));
     const incoming=permissions.filter(p=>!original.permissions.includes(p));
@@ -80,6 +83,7 @@ function grantReview(kind, data, payload, original, links, expiration) {
     ${changes(original?'查看新增邮箱':'查看授权邮箱',additions)}${changes('查看移除邮箱',removals)}
     ${changes('查看已排除邮箱',base.filter(a=>blocked(a)))}
     ${scopeType!=='aliases'?'<p class="muted">'+scopeHints[scopeType]+'</p>':''}
+    ${permissions.includes('codeLink') ? '<p class="grant-warning">平台可保存取码链接。关闭 API 授权不会收回已有链接，停止共享时还需在子邮箱撤销链接。</p>':''}
     ${permissions.includes('aliasKey') ? '<p class="grant-warning">平台调用已授权的地址、验证码和邮件接口时会自动收到子邮箱密钥，可直接在前台查看邮件与验证码。撤销 API 授权不会作废已获取的密钥。如需收回，请先撤销授权，再重置对应子邮箱密钥。</p>' : ''}
     ${duplicates ? '<p class="grant-warning">有 '+duplicates+' 个'+units+'已授权给其他有效密钥，确认后将保留多份授权。</p>':''}
     ${original ? '<p class="muted">本次修改保留原密钥。保存后，后续请求按新权限校验。</p>':''}`;
@@ -116,7 +120,7 @@ async function editApiKey(kind,data,original) {
       ${query?'<div data-exclusions></div>':''}
       <div data-expiry></div>
       <div><strong>访问权限</strong><div class="grant-options">${permissions}</div></div>
-      ${query?'':`<label class="field" data-allowed hidden>预授权母邮箱地址（每行一个，最多 50 个）<textarea name="allowedEmails">${escapeHtml(original?.allowed_emails.join('\n'))}</textarea></label>`}
+      ${query?`<label class="field" data-link-origin hidden>取码站点<input type="url" name="codeLinkOrigin" maxlength="512" value="${escapeHtml(original?.code_link_origin || location.origin)}"><small>填写本系统对外使用的 HTTPS 地址，仅包含域名和可选端口。</small></label>`:`<label class="field" data-allowed hidden>预授权母邮箱地址（每行一个，最多 50 个）<textarea name="allowedEmails">${escapeHtml(original?.allowed_emails.join('\n'))}</textarea></label>`}
       <small class="muted">${integrationLabels[kind][4]}</small>
     </div>
     <div data-review hidden></div>
@@ -143,7 +147,20 @@ async function editApiKey(kind,data,original) {
     else {picker.replaceChildren();selected.all=[];}
     exclusions?.update();
   }
-  if(query) form.elements.scopeType.onchange=choose;
+  if(query) {
+    form.elements.scopeType.onchange=choose;
+    const read=form.querySelector('[value="codeLink"]');
+    const auto=form.querySelector('[value="autoCodeLink"]');
+    const syncLinks=()=>{
+      if (!read.checked) auto.checked=false;
+      auto.disabled=!read.checked;
+      form.querySelector('[data-link-origin]').hidden=!read.checked;
+      form.elements.codeLinkOrigin.disabled=!read.checked;
+      form.elements.codeLinkOrigin.required=read.checked;
+    };
+    read.onchange=syncLinks;
+    syncLinks();
+  }
   else {
     const updateAllowed=()=>{
       const field=form.querySelector('[data-allowed]');
@@ -179,12 +196,16 @@ async function editApiKey(kind,data,original) {
       if(!fields.get('name').trim()) return alert.textContent='请填写密钥名称';
       if(!scope.length && scopeType()!=='all' && !allowedEmails) return alert.textContent='请选择授权邮箱';
       if(!permissions.length) return alert.textContent='请至少选择一项权限';
+      if (permissions.includes('codeLink')) {
+        if (!permissions.some(p=>!['autoCodeLink','codeLink'].includes(p))) return alert.textContent='请同时选择读取邮箱地址等查询权限';
+        if (!/^https:\/\/[^/?#@\\\s]+\/?$/i.test(fields.get('codeLinkOrigin'))) return alert.textContent='请填写 HTTPS 取码站点，不包含路径';
+      }
       if(expiry.preview()==='期限无效') return alert.textContent='请检查有效期';
       const rules=exclusions?.read();
       if (rules && [rules.exact,rules.contains].some(words=>words.length>100 || words.some(term=>term.length>80))) {
         return alert.textContent='每种备注规则最多 100 个关键词，每个最多 80 个字符';
       }
-      payload={exclusions:rules,name:fields.get('name').trim(),scopeType:scopeType(),scope,permissions,allowedEmails,
+      payload={exclusions:rules,codeLinkOrigin:fields.get('codeLinkOrigin') || undefined,name:fields.get('name').trim(),scopeType:scopeType(),scope,permissions,allowedEmails,
         expiry:expiry.read(),revision:original?.revision};
       if (payload.scopeType==='aliases') {
         payload.bindings=Object.fromEntries(aliases.filter(a=>selected.aliases.has(String(a.id))).map(a=>[a.id,a.binding]));
@@ -224,6 +245,7 @@ async function manageApiKey(kind,data,key) {
     <dt>密钥状态</dt><dd>•••• ${escapeHtml(key.hint)} · ${keyStateLabel(key,data.enabled)}${key.paused && apiKeyState(key)==='expired'?'（已暂停）':''}</dd>
     <dt>有效期至</dt><dd>${expiryLabel(key.expires_at)}</dd>
     <dt>今日调用</dt><dd>${key.calls} 次 · 最近调用 ${formatDate(key.last_used_at)}</dd>
+    ${key.code_link_origin?'<dt>取码站点</dt><dd>'+escapeHtml(key.code_link_origin)+'</dd>':''}
     <dt>权限</dt><dd>${key.permissions.map(p=>permissionNames[p]).join('、')}</dd>
     <dt>范围</dt><dd>${scopeNames[key.scope_type]} · ${items.length} 个${query?'子邮箱':'母邮箱'}
       ${query && parents.length?'<br>'+escapeHtml(parents.map(p=>p.name).join('、')):''}</dd>

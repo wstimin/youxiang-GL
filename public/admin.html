@@ -7,7 +7,7 @@
   <title>mail管理</title>
   <link rel="icon" type="image/svg+xml" href="/assets/public-mail-favicon.svg?v=20260815-2">
   <link rel="stylesheet" href="/assets/theme.css?v=20261221-1">
-  <link rel="stylesheet" href="/assets/admin-design.css?v=133-1">
+  <link rel="stylesheet" href="/assets/admin-design.css?v=135-1">
 </head>
 <body>
   <div class="admin-shell">
@@ -123,6 +123,7 @@
           <div class="section-head">
             <div><h2>子邮箱管理</h2><p>管理公开查询使用的子邮箱、独立查询密钥和启用状态。</p></div>
             <div class="head-actions">
+              <button id="select-undistributed" class="btn btn-secondary">选择未分发</button>
               <button id="bulk-alias-picker" class="btn btn-secondary">批量管理</button>
               <div class="alias-copy-group">
                 <button id="copy-selected-aliases" class="btn btn-secondary" data-copy-alias="selected" title="复制选中的邮箱和密钥"><i data-lucide="copy" class="icon"></i>批量复制</button>
@@ -132,9 +133,9 @@
               <details class="export-menu"><summary class="btn btn-secondary"><i data-lucide="download" class="icon"></i>导出 ▾</summary>
                 <div>
                   <button id="export-new-aliases" class="btn btn-secondary"><i data-lucide="download" class="icon"></i>导出新增</button>
-                  <button id="export-selected-aliases" class="btn btn-secondary"><i data-lucide="list-checks" class="icon"></i>导出选中</button>
+                  <button id="export-selected-aliases" class="btn btn-secondary"><i data-lucide="list-checks" class="icon"></i>导出选中…</button>
                   <button id="export-undistributed-aliases" class="btn btn-secondary"><i data-lucide="inbox" class="icon"></i>导出未分发</button>
-                  <button id="export-code-links" class="btn btn-secondary" disabled><i data-lucide="link" class="icon"></i>导出选中取码链接</button>
+                  <button id="export-code-links" class="btn btn-secondary" disabled><i data-lucide="link" class="icon"></i>导出选中取码链接…</button>
                   <button id="export-all-aliases" class="btn btn-secondary"><i data-lucide="archive" class="icon"></i>导出全部</button>
                 </div>
               </details>
@@ -143,15 +144,16 @@
           </div>
           <div id="alias-stats" class="compact-stats"></div>
           <div class="card management-card paged-card">
-            <div class="card-header"><div><h3>子邮箱列表</h3><span class="card-subtitle">默认复制邮箱和密钥。复制、导出均不会自动标记已分发。</span></div><span id="alias-count" class="list-count"></span></div>
+            <div class="card-header"><div><h3>子邮箱列表</h3><span class="card-subtitle"><span id="copy-preference"></span>复制和导出不会标记已分发。</span></div><span id="alias-count" class="list-count"></span></div>
             <div class="management-toolbar alias-toolbar">
               <div class="field search-field"><label class="sr-only" for="alias-search">搜索子邮箱</label><i data-lucide="search" class="icon"></i><input id="alias-search" type="search" placeholder="搜索子邮箱、备注或分发备注"></div>
-              <div class="toolbar-filters"><label class="field compact-field"><span class="sr-only">所属母邮箱</span><select id="alias-account-filter"><option value="">全部母邮箱</option></select></label><label class="field compact-field"><span class="sr-only">状态</span><select id="alias-status-filter"><option value="">全部状态</option><option value="undistributed">未分发</option><option value="distributed">已分发</option><option value="expiring">即将到期（3 天内）</option><option value="expired">已过期</option><option value="enabled">已启用</option><option value="disabled">已停用</option></select></label></div>
+              <div class="toolbar-filters"><label class="field compact-field"><span class="sr-only">所属母邮箱</span><select id="alias-account-filter"><option value="">全部母邮箱</option></select></label><label class="field compact-field"><span class="sr-only">状态</span><select id="alias-status-filter"><option value="">全部状态</option><option value="undistributed">未分发</option><option value="linked">已生成取码链接</option><option value="unlinked">未生成取码链接</option><option value="distributed">已分发</option><option value="expiring">即将到期（3 天内）</option><option value="expired">已过期</option><option value="enabled">已启用</option><option value="disabled">已停用</option></select></label></div>
             </div>
             <div class="bulk-controls" hidden>
               <span aria-live="polite"></span>
               <button class="btn btn-secondary" data-distribute="yes">标记已分发</button>
               <button class="btn btn-secondary" data-distribute="no">取消分发</button>
+              <button class="btn btn-secondary" data-rotate-links>重新生成链接</button>
               <button class="btn btn-secondary" data-revoke-links>撤销取码链接</button>
               <button class="btn btn-secondary" data-enabled="true">启用</button>
               <button class="btn btn-secondary" data-enabled="false">停用</button>
@@ -229,10 +231,12 @@
   <div id="modal-root"></div>
   <div id="toast" class="toast hidden" role="status"></div>
   <div id="alias-copy-options" hidden aria-label="复制格式">
-    <button data-format="pair">邮箱--密钥 <small>默认</small></button>
+    <button data-format="pair">邮箱--密钥</button>
     <button data-format="address">邮箱地址</button>
     <button data-format="token">查询密钥</button>
     <button data-format="link" title="首次复制时生成。持有链接即可查看当前及后续有效验证码">取码链接 <small>仅验证码</small></button>
+    <button data-format="addressLink">邮箱--取码链接</button>
+    <button data-format="bundle">邮箱--密钥--取码链接</button>
     <button data-format="url">查询网址＋邮箱--密钥</button>
   </div>
   <script src="/assets/vendor/lucide.js?v=20260809-7"></script>
@@ -240,11 +244,11 @@
   <script src="/assets/expiry.js?v=121-1"></script>
   <script src="/assets/grant-controls.js?v=133-1"></script>
   <script src="/assets/query-exclusions.js?v=133-1"></script>
-  <script src="/assets/key-editor.js?v=133-1"></script>
-  <script src="/assets/operations.js?v=134-1"></script>
+  <script src="/assets/key-editor.js?v=135-1"></script>
+  <script src="/assets/operations.js?v=135-1"></script>
   <script src="/assets/source-editor.js?v=121-1"></script>
-  <script src="/assets/integrations.js?v=133-1"></script>
-  <script src="/assets/alias-actions.js?v=134-1"></script>
-  <script src="/assets/admin.js?v=134-1"></script>
+  <script src="/assets/integrations.js?v=135-1"></script>
+  <script src="/assets/alias-actions.js?v=135-1"></script>
+  <script src="/assets/admin.js?v=135-1"></script>
 </body>
 </html>

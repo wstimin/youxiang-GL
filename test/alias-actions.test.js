@@ -12,13 +12,22 @@ test('copy and TXT share the same pair format and keep keys outside the query UR
   const actions = read('alias-actions');
   const format = require('node:vm').runInNewContext(
     admin.slice(admin.indexOf('function formatAliasSecrets('), admin.indexOf('function downloadText(')) +
-    actions.slice(actions.indexOf('function formatAliasCopy('), actions.indexOf('async function copyAliases(')) +
+    actions.slice(actions.indexOf('function aliasColumns('), actions.indexOf('async function copyAliases(')) +
     '\nformatAliasCopy'
   );
   const rows = [{address:'one@example.test',token:'first'},{address:'two@example.test',token:'second'}];
   const pairs = 'one@example.test--first\ntwo@example.test--second';
   assert.equal(format([{path:'/code/a'},{path:'/code/b'}],'link','https://example.test'),
     'https://example.test/code/a\nhttps://example.test/code/b');
+  const linked=rows.map((r,i)=>({...r,path:'/code/link'+i}));
+  assert.equal(format(linked,'addressLink','https://example.test'),
+    'one@example.test--https://example.test/code/link0\ntwo@example.test--https://example.test/code/link1');
+  assert.equal(format(linked,'bundle','https://example.test'),
+    'one@example.test--first--https://example.test/code/link0\ntwo@example.test--second--https://example.test/code/link1');
+  const csv=require('node:vm').runInNewContext(actions.slice(actions.indexOf('function aliasColumns('),
+    actions.indexOf('function formatAliasCopy('))+'\nformattedAliasRows');
+  assert.equal(csv([{address:'=x"z@example.test',path:'/code/sample'}],'addressLink','https://example.test',true),
+    '\uFEFF"address","codeLink"\r\n"\'=x""z@example.test","https://example.test/code/sample"');
   assert.equal(format(rows,'pair'),pairs);
   assert.equal(format(rows,'address'),'one@example.test\ntwo@example.test');
   assert.equal(format(rows,'token'),'first\nsecond');
@@ -235,4 +244,114 @@ test('single links return only the latest live code and can be revoked independe
   const third=(await links([{...a,id:3}])).links[0].path;
   for (let i=0;i<60;i++) await read(third,'waiting');
   await read(third,'limited');
+});
+
+test('link read and automatic issuance are separate, scoped grants, with revocation taking precedence',async t=>{
+  const {seed,base,query,rows,initDatabase}=await fixture(t);
+  const a=await seed(1);
+  await seed(2);
+  const admin='/admin/integrations/query';
+  const call=async(path,body,token,status=200,method=body?'POST':'GET')=>{
+    const headers=token ? {Authorization:'Bearer '+token} : {Cookie:'cv_session=session','X-CSRF-Token':'csrf'};
+    const response=await fetch(base+'/api'+path,{method,headers:{...headers,'Content-Type':'application/json'},body:JSON.stringify(body)});
+    const data=await response.json();
+    assert.equal(response.status,status,path+' '+(data.error || ''));
+    return data;
+  };
+  await call(admin,{enabled:true},null,200,'PATCH');
+  const config={name:'Link reader',scopeType:'accounts',scope:[1],days:3,codeLinkOrigin:'https://mail.example.test/'};
+  const grant=async(permissions,options={},status=201)=>(await call(admin,{...config,permissions,...options},null,status)).token;
+  const list=async token=>(await call('/v1/query/aliases',undefined,token)).items;
+  const read=(token,path='1/code',status=200)=>call('/v1/query/aliases/'+path,undefined,token,status);
+  const bulk=(token,aliases,status=200,kind='codes')=>call('/v1/query/batch/'+kind,{aliases},token,status);
+  const item=(id,linkRevision=0)=>({id,version:1,linkRevision});
+  const manage=(action,items,status=200)=>call('/admin/aliases/code-links',{action,items},null,status);
+  const lookup=async url=>(await fetch(base+new URL(url).pathname)).status;
+  const existing=await grant(['address','code']);
+  await query('ALTER TABLE api_keys DROP COLUMN code_link_origin');
+  await initDatabase();
+  assert.ok(!('codeLink' in (await list(existing))[0]));
+  assert.ok(!(await call('/admin/integrations/manage')).permissions.includes('codeLink'));
+  await grant(['address','autoCodeLink'],{},400);
+  await grant(['codeLink'],{},400);
+  for (const codeLinkOrigin of [null,'http://example.test','https://user@other.test','https://example.test/code/']) {
+    await grant(['address','codeLink'],{codeLinkOrigin},400);
+  }
+  const reader=await grant(['address','codeLink']);
+  assert.ok((await list(reader)).every(r=>r.codeLink===null));
+  await read(reader,'1/code',403);
+  const perms=['address','code','body','list','codeLink','autoCodeLink'];
+  const key=await grant(perms,{exclusions:{aliases:[2]}});
+  await read(key,'2/code',403);
+  await bulk(key,[1,2],403);
+  assert.equal((await rows('SELECT id FROM aliases WHERE code_link_digest IS NOT NULL')).length,0);
+  const page=await list(key);
+  assert.equal(page.length,1);
+  const link=page[0].codeLink;
+  assert.match(link,/^https:\/\/mail\.example\.test\/code\/cl_[\w-]{43}$/);
+  assert.equal(await lookup(link),200);
+  assert.ok(!('queryKey' in page[0]));
+  assert.equal((await read(key)).codeLink,link);
+  assert.equal((await read(key,'1/messages')).codeLink,link);
+  assert.deepEqual((await bulk(key,[1,1])).items.map(r=>r.codeLink),[link,link]);
+  assert.equal((await bulk(key,[1],200,'messages')).items[0].codeLink,link);
+  assert.equal((await list(reader))[0].codeLink,link);
+  assert.ok(!('codeLink' in await read(existing)));
+  const withKeys=await grant(['aliasKey','codeLink'],{scopeType:'aliases',scope:[1]});
+  assert.equal((await read(withKeys,'1/key')).queryKey,a.token);
+  assert.equal((await read(withKeys,'1/key')).codeLink,link);
+  assert.equal((await bulk(withKeys,[1],200,'keys')).items[0].codeLink,link);
+  await seed(3);
+  assert.equal((await list(key)).length,2);
+  const filtered=async status=>(await call('/admin/lists/aliases?status='+status)).rows.map(r=>Number(r.id));
+  assert.deepEqual(await filtered('linked'),[3,1]);
+  assert.deepEqual(await filtered('unlinked'),[2]);
+  assert.equal((await manage('rotate',[item(1),item(3)])).count,2);
+  assert.equal(await lookup(link),404);
+  const next=(await read(key)).codeLink;
+  assert.notEqual(next,link);
+  await manage('rotate',[item(1)],409);
+  await manage('revoke',[item(1,1),item(3,1)]);
+  assert.equal(await lookup(next),404);
+  assert.ok((await list(key)).every(r=>r.codeLink===null));
+  assert.equal((await read(key)).codeLink,null);
+  assert.equal((await read(withKeys,'1/key')).queryKey,a.token);
+  const manual=await manage('copy',[item(1,2)]);
+  assert.equal((await read(key)).codeLink,'https://mail.example.test'+manual.links[0].path);
+  await call('/admin/aliases/1/regenerate',{});
+  assert.equal((await read(key)).codeLink,null);
+  const logs=JSON.stringify(await rows('SELECT * FROM audit_logs'));
+  assert.ok(!logs.includes('cl_') && !logs.includes(a.token) && !logs.includes(key));
+  assert.ok(logs.includes('+autoCodeLink') && logs.includes('+codeLink'));
+  await query("INSERT INTO aliases(mail_account_id,address) SELECT 1,'more'||n||'@example.test' FROM generate_series(1,52) n");
+  const auto=await grant(['address','autoCodeLink','codeLink'],{scopeType:'all',scope:[],exclusions:{aliases:[1,2,3]}});
+  const page1=await call('/v1/query/aliases',undefined,auto);
+  assert.equal(page1.nextOffset,50);
+  const page2=await call('/v1/query/aliases?offset='+page1.nextOffset,undefined,auto);
+  assert.equal(page2.nextOffset,null);
+  assert.equal(page2.items.length,2);
+  const allLinks=[...page1.items,...page2.items].map(r=>r.codeLink);
+  assert.ok(allLinks.every(Boolean) && new Set(allLinks).size===52);
+  const {digest,pool}=require('../src/lib');
+  const [{id}]=await rows('SELECT id FROM api_keys WHERE token_digest=$1',[digest(auto)]);
+  await call(admin+'/'+id,{...config,permissions:['address']},null,200,'PATCH');
+  assert.ok((await list(auto)).every(row=>!('codeLink' in row)));
+  await query('UPDATE mail_accounts SET enabled=false WHERE id=1');
+  assert.ok((await list(reader)).every(r=>r.codeLink===null));
+  await query('UPDATE mail_accounts SET enabled=true WHERE id=1');
+  const oldQuery=pool.query;
+  let changed=false;
+  try {
+    pool.query=async (sql,params)=>{
+      const result=await oldQuery(sql,params);
+      if (!changed && sql.includes('AS active FROM aliases a')) {
+        changed=true;
+        await oldQuery("UPDATE api_keys SET revision=revision+1,permissions=ARRAY['code'] WHERE token_digest=$1",[digest(key)]);
+      }
+      return result;
+    };
+    assert.equal((await read(key,'4/code')).codeLink,null);
+    assert.ok(changed);
+  } finally { pool.query=oldQuery; }
+  assert.ok(!('codeLink' in await read(key,'4/code')));
 });

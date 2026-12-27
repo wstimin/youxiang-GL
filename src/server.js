@@ -813,7 +813,10 @@ app.get('/api/admin/lists/:resource', ...adminApi(async (req, res) => {
       ['expired', 'AND a.token_expires_at <= NOW()'],
       ['expiring', "AND a.token_expires_at > NOW() AND a.token_expires_at <= NOW() + interval '72 hours'"],
       ['distributed', 'AND a.distributed_at IS NOT NULL'],
-      ['undistributed', 'AND a.distributed_at IS NULL']
+      ['undistributed', 'AND a.distributed_at IS NULL'],
+      ['new', 'AND a.exported_at IS NULL'],
+      ['linked', 'AND a.code_link_digest IS NOT NULL'],
+      ['unlinked', 'AND a.code_link_digest IS NULL']
     ]).get(req.query.status) || '';
     const where = `WHERE ($1 = '' OR a.address ILIKE '%' || $1 || '%' OR a.label ILIKE '%' || $1 || '%'
         OR a.distribution_note ILIKE '%' || $1 || '%')
@@ -1221,7 +1224,7 @@ app.patch('/api/admin/aliases/:id', ...adminApi(async (req, res) => {
       const token = 'cv_' + randomToken(24);
       await db.query(
         `UPDATE aliases SET mail_account_id = $1, address = $2, token_digest = $3, token_encrypted = $4,
-         code_link_digest = NULL, code_link_encrypted = NULL,
+         code_link_digest = NULL, code_link_encrypted = NULL, code_link_revision = code_link_revision + 1,
          token_hint = $5, key_version = key_version + 1, exported_at = NULL, distributed_at = NULL, distribution_note = '', bound_since = NOW()
          WHERE id = $6`, [accountId, address, digest(token), encrypt(token), token.slice(-6), old.id]);
     }
@@ -1424,7 +1427,7 @@ app.post('/api/admin/aliases/:id/regenerate', ...adminApi(async (req, res) => {
   const token = `cv_${randomToken(24)}`;
   const result = await pool.query(
     `UPDATE aliases SET token_digest = $1, token_encrypted = $2, token_hint = $3,
-     code_link_digest = NULL, code_link_encrypted = NULL,
+     code_link_digest = NULL, code_link_encrypted = NULL, code_link_revision = code_link_revision + 1,
      key_version = key_version + 1, exported_at = NULL, distributed_at = NULL, distribution_note = '', updated_at = NOW()
      WHERE id = $4 AND (token_expires_at IS NULL OR token_expires_at > NOW()) RETURNING address`,
     [digest(token), encrypt(token), token.slice(-6), req.params.id]

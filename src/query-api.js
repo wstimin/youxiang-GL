@@ -1,6 +1,7 @@
 'use strict';
 
-const { pool, decrypt, digest, normalizeEmail, validEmail } = require('./lib');
+const { pool, transaction, decrypt, digest, normalizeEmail, validEmail } = require('./lib');
+const { resolveCodeLinks } = require('./code-links');
 const { excluded } = require('./api-keys');
 const { settings } = require('./operations');
 const { searchBody, parsePublicCursor, makePublicCursor } = require('./search');
@@ -52,38 +53,51 @@ function requestRefs(req,batch) {
   return [200,refs];
 }
 
-// One lookup per response, after the mail query. Never attach another binding's
-// key if an alias is reset/rebound or the grant changes while we read mail.
+// Resolve both optional fields with one recheck of the grant and the binding.
+// Only automatic issuance needs locks. Lock in the same order as admin batches.
 async function finalizeQuery(key, aliases, items) {
-  const withKeys = key.permissions.includes('aliasKey');
-  if ((!withKeys && !key.has_exclusions) || !aliases.length) return true;
-  const versions = new Map(aliases.filter(a => a.active !== false).map(a => [a.id,a.key_version]));
-  const keys = new Map();
-  if (versions.size) {
-    // Recheck dynamic rules after the mail read. An exclusion invalidates the entire batch.
-    const columns = withKeys ? `, CASE WHEN k.revision=$7 AND 'aliasKey'=ANY(k.permissions)
-          AND NOT k.paused AND (k.expires_at IS NULL OR k.expires_at>NOW()) AND m.enabled
-          AND NOT ${excluded} THEN a.token_encrypted END AS token_encrypted, a.token_digest` : '';
-    const params = [...scopeArgs(key),[...versions.keys()],[...versions.values()],key.id];
-    if (withKeys) params.push(key.revision);
-    const { rows } = await pool.query(
-      `SELECT a.id, ${excluded} AS blocked ${columns}
-       FROM aliases a JOIN unnest($4::bigint[], $5::int[]) AS requested(id,version)
-         ON requested.id=a.id AND requested.version=a.key_version
-       JOIN api_keys k ON k.id=$6 AND k.kind='query'
-       JOIN api_modules m ON m.kind=k.kind
-       WHERE ${inScope} AND ${readable}`,params);
+  const withKeys=key.permissions.includes('aliasKey');
+  const withLinks=key.permissions.includes('codeLink');
+  const auto=withLinks && key.permissions.includes('autoCodeLink');
+  if ((!withKeys && !withLinks && !key.has_exclusions) || !aliases.length) return true;
+  const versions=new Map(aliases.filter(a=>a.active!==false).map(a=>[a.id,a.key_version]));
+  const read=async db=>{
+    const {rows}=await db.query(
+      `SELECT a.id, ${excluded} AS blocked
+         ${withKeys ? ", CASE WHEN 'aliasKey'=ANY(k.permissions) THEN a.token_encrypted END AS token_encrypted, a.token_digest" : ''}
+         ${withLinks ? `, a.address, a.code_link_digest, a.code_link_encrypted, a.code_link_revision,
+           CASE WHEN ma.enabled AND 'codeLink'=ANY(k.permissions) THEN k.code_link_origin END AS origin,
+           'autoCodeLink'=ANY(k.permissions) AS auto_create` : ''}
+         FROM aliases a JOIN unnest($4::bigint[],$5::int[]) AS sel(id,version)
+           ON a.id=sel.id AND a.key_version=sel.version
+         ${scopeJoin} JOIN api_modules m ON m.kind=k.kind
+         ${withLinks?'JOIN mail_accounts ma ON ma.id=a.mail_account_id':''}
+         WHERE ${inScope} AND ${readable} AND m.enabled AND NOT k.paused
+           AND (k.expires_at IS NULL OR k.expires_at>NOW())
+         ORDER BY a.id ${auto?'FOR UPDATE OF a FOR SHARE OF k, m, ma':''}`,
+      [...scopeArgs(key),[...versions.keys()],[...versions.values()],key.id,key.revision]);
     if (rows.some(row=>row.blocked)) return false;
+    const keys=new Map();
     for (const row of rows) {
       if (!row.token_encrypted) continue;
       let token;
-      try { token = decrypt(row.token_encrypted); }
-      catch { continue; } // Damaged records must not break the other mailboxes.
-      if (token && digest(token) === row.token_digest) keys.set(String(row.id),token);
+      try { token=decrypt(row.token_encrypted); }
+      catch { continue; }
+      if (token && digest(token)===row.token_digest) keys.set(String(row.id),token);
     }
-  }
-  if (withKeys) items.forEach((item,index) => { item.queryKey = keys.get(String(aliases[index].id)) ?? null; });
-  return true;
+    if (withKeys) items.forEach((item,i)=>{ item.queryKey=keys.get(String(aliases[i].id)) ?? null; });
+    if (withLinks) {
+      const eligible=rows.filter(row=>row.origin);
+      const {links,count}=await resolveCodeLinks(db,eligible,{external:true});
+      if (count) key.issuedLinks=count;
+      for (const [i,item] of items.entries()) {
+        const link=links.get(String(aliases[i].id));
+        item.codeLink=link ? eligible[0].origin+link.path : null;
+      }
+    }
+    return true;
+  };
+  return auto ? transaction(read) : read(pool);
 }
 
 async function resolveAliases(refs, key) {

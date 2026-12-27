@@ -23,6 +23,36 @@ async function latestCode(token) {
   return row;
 }
 
+// Callers hold the selected alias rows locked when issuance is possible.
+async function resolveCodeLinks(db,rows,{rotate=false,external=false}) {
+  const links = new Map();
+  const created = [];
+  for (const row of rows) {
+    let token;
+    if (!rotate && row.code_link_digest) {
+      try { token=decrypt(row.code_link_encrypted); }
+      catch { token=null; }
+      if (!token || !linkPattern.test(token) || digest(token)!==row.code_link_digest) {
+        if (external) continue;
+        return {error:'已有取码链接不可恢复，请先撤销后重新生成',status:409};
+      }
+    } else {
+      if (external && (!row.auto_create || row.code_link_revision!==0)) continue;
+      token='cl_'+randomToken(32);
+      created.push({id:row.id,hash:digest(token),encrypted:encrypt(token)});
+    }
+    links.set(String(row.id),{address:row.address,path:'/code/'+token});
+  }
+  if (created.length) {
+    await db.query(
+      `UPDATE aliases a SET code_link_digest=s.hash, code_link_encrypted=s.encrypted,
+         code_link_revision=a.code_link_revision+$4::integer
+       FROM unnest($1::bigint[],$2::text[],$3::text[]) AS s(id,hash,encrypted) WHERE a.id=s.id`,
+      [created.map(r=>r.id),created.map(r=>r.hash),created.map(r=>r.encrypted),rotate?1:0]);
+  }
+  return {links,count:created.length};
+}
+
 async function manageLinks(db,selection,items,action,actor,ip) {
   // Serialize first use with revocation. Lock in ID order, respond in selection order.
   const {rows} = await db.query(
@@ -44,29 +74,11 @@ async function manageLinks(db,selection,items,action,actor,ip) {
     return {count:rowCount};
   }
   if (rows.some(row=>!row.active)) return {status:409,error:'所选邮箱中有停用或过期项，请先启用、续期或取消勾选'};
-  const links = new Map();
-  const created = [];
-  for (const row of rows) {
-    let token;
-    if (row.code_link_digest) {
-      try { token=decrypt(row.code_link_encrypted); }
-      catch { token=null; }
-      if (!token || !linkPattern.test(token) || digest(token)!==row.code_link_digest) {
-        return {status:409,error:'已有取码链接不可恢复，请先撤销后重新生成'};
-      }
-    } else {
-      token='cl_'+randomToken(32);
-      created.push({id:row.id,hash:digest(token),encrypted:encrypt(token)});
-    }
-    links.set(String(row.id),{address:row.address,path:'/code/'+token});
-  }
-  if (created.length) {
-    await db.query(
-      `UPDATE aliases a SET code_link_digest=s.hash, code_link_encrypted=s.encrypted
-       FROM unnest($1::bigint[],$2::text[],$3::text[]) AS s(id,hash,encrypted) WHERE a.id=s.id`,
-      [created.map(r=>r.id),created.map(r=>r.hash),created.map(r=>r.encrypted)]);
-  }
-  await audit({...log,detail:'共 '+rows.length+' 条取码链接，新增 '+created.length+' 条'},db);
+  const result=await resolveCodeLinks(db,rows,{rotate:action==='rotate'});
+  if (result.error) return result;
+  const {links,count}=result;
+  await audit({...log,detail:'共 '+rows.length+' 条取码链接，签发 '+count+' 条'},db);
+  if (action==='rotate') return {count};
   return {links:selection.ids.map(id=>links.get(String(id)))};
 }
 
@@ -88,7 +100,7 @@ function registerCodeLinks(app,{adminApi,aliasSelection,noStore,rateLimit}) {
   app.post('/api/admin/aliases/code-links',...adminApi(async(req,res)=>{
     const selection=aliasSelection(req.body);
     const {items,action}=req.body || {};
-    if (!selection || !['copy','export','revoke'].includes(action) ||
+    if (!selection || !['copy','export','revoke','rotate'].includes(action) ||
         items.some(item=>!Number.isInteger(item.linkRevision) || item.linkRevision<0 || item.linkRevision>2147483647)) {
       return res.status(400).json({error:'请选择 1 至 500 个不同的子邮箱及有效操作'});
     }
@@ -103,4 +115,4 @@ function registerCodeLinks(app,{adminApi,aliasSelection,noStore,rateLimit}) {
   }));
 }
 
-module.exports = {registerCodeLinks};
+module.exports = {registerCodeLinks,resolveCodeLinks};
